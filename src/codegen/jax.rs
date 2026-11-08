@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A program as a JAX function: the same static-shape, no-branch dataflow
 //! that XLA compiles for CPU, GPU and TPU, written out as `jax.numpy`.
 //!

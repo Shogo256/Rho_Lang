@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared libraries opened by the operating system's loader, called
 //! directly: dlopen on Unix, LoadLibraryW on Windows. This is how
 //! `rhoc --run` and difftest load the kernels they compile.

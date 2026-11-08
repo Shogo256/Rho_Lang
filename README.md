@@ -1,7 +1,7 @@
 # ρ (RHO)
 
 [![CI](https://github.com/Shogo256/Rho_Lang/actions/workflows/ci.yml/badge.svg)](https://github.com/Shogo256/Rho_Lang/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-AGPL%203.0%20%2F%20commercial-blue.svg)](NOTICE)
 
 ```
    _ __
@@ -357,4 +357,11 @@ the list above says it leaves out.
 - [CHANGELOG.md](CHANGELOG.md)
 - Bugs go to Issues, with the `.rho` that shows them
 
-Apache 2.0.
+## License
+
+AGPL-3.0, with an exception that leaves what `rhoc` generates — kernels,
+JAX modules, circuits — under whatever terms you choose; see
+[NOTICE](NOTICE). A commercial license is available for products and
+services that cannot meet the AGPL; see [COMMERCIAL.md](COMMERCIAL.md).
+Contributions are taken on the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
+Versions up to 1.1.0 remain under Apache 2.0.

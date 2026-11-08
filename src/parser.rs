@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::ast::*;
 use crate::error::{HarmonyDisruption, Result};
 use std::cell::RefCell;

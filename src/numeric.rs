@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The value a program is evaluated over.
 //!
 //! The reference interpreter is written against this trait rather than against

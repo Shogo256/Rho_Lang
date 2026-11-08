@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """`python -m rho`: the glyph, the version, and where the compiler is."""
 import shutil
 import subprocess

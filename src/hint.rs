@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Hints: when a program is refused, how it is written in ρ.
 //!
 //! A refusal points at a line. Each rule here looks at that line for a habit

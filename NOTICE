@@ -1,4 +1,28 @@
 ρ (RHO) Language
 Copyright 2026 Shogo Toda
 
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+ρ is available under either of two licenses:
+
+  - the GNU Affero General Public License, version 3 only (see LICENSE),
+    together with the output exception below; or
+  - a commercial license from Shogo Toda (see COMMERCIAL.md).
+
+Versions up to and including 1.1.0 were released under the Apache License,
+Version 2.0, and stay available under it. Later versions are not.
+
+
+Output exception
+
+Additional permission under section 7 of the GNU Affero General Public
+License, version 3:
+
+The files that rhoc generates from a ρ program — LLVM IR and the shared
+libraries and objects built from it, JAX modules, SystemVerilog circuits,
+and any other file the compiler writes as the translation of that program —
+are not covered by this License merely because ρ produced them, and neither
+are the parts of ρ that rhoc copies into them. You may use, license and
+distribute such files under terms of your choice.
+
+This permission covers the generated files only. It does not extend to the
+compiler, the interpreter, the Python package, or any other part of ρ
+itself.

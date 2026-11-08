@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A program's functions as Lean 4 definitions over the integers, for
 //! proofs about them: `rhoc --emit-lean FILE.lean`.
 //!

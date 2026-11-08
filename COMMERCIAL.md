@@ -1,0 +1,36 @@
+# Commercial license
+
+ρ is free under the AGPL-3.0, with an exception that leaves what `rhoc`
+generates — kernels, JAX modules, circuits — under whatever terms you choose
+(see [NOTICE](NOTICE)). A commercial license from Shogo Toda replaces the
+AGPL for organisations that cannot meet it.
+
+## When you need one
+
+- You ship a product, device or library that contains ρ's compiler,
+  interpreter or Python package, and you do not want to release that
+  product's source under the AGPL.
+- You offer ρ, or a modified ρ, to others over a network — a hosted
+  compiler, a service built on it — without releasing its source.
+- Your organisation's policy does not allow AGPL software.
+
+## When you do not
+
+- Running ρ for your own work, research or teaching, as long as you neither
+  distribute it nor offer a modified ρ to others over a network.
+- Using the kernels, modules and circuits `rhoc` generates: the output
+  exception leaves them yours, under either license.
+
+## What it can include
+
+- The right to use, embed and distribute ρ in proprietary products, free of
+  the AGPL's obligations
+- Support, with a response time set in the agreement
+- Long-term maintenance of a chosen release
+- The verification record of a release: the differential-test and sweep
+  results behind each claim in the README
+
+## Contact
+
+Shogo Toda — shogo.ip.che.256@gmail.com. Say who you are, what you would
+build with ρ, and how it would be shipped or offered.

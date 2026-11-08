@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Static checking of `!` constraints.
 //!
 //! The expanded program is evaluated in interval arithmetic, which needs no

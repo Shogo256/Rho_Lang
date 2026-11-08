@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+ρ is now offered under the AGPL-3.0 or a commercial license, in place of
+Apache 2.0. An output exception (in NOTICE) leaves the kernels, JAX modules
+and circuits that `rhoc` generates under whatever terms their author
+chooses. COMMERCIAL.md says who needs the commercial license and what it
+can include; CONTRIBUTING.md asks contributors for the right to license
+their work both ways. 1.1.0 and earlier stay under Apache 2.0.
+
 ## 1.1.0 — 2026-11-03
 
 What changed since 1.0, in one paragraph: a refused line now says how ρ

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Flow fusion for the compiled kernel.
 //!
 //! Each `→` is a sweep that writes its whole space, and the next flow reads

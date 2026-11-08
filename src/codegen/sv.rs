@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A program as a circuit: SystemVerilog for a streaming pipeline that takes
 //! one cell per clock, in row-major order, and gives one cell per clock back.
 //!

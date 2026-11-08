@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `rhoc --constant-time`: the rules a program keeps when its cells are
 //! secrets, checked on the program after its functions are expanded.
 //!

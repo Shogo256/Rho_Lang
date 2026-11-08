@@ -1,4 +1,6 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Copied into every kernel rhoc builds; the output exception in NOTICE
+ * leaves those kernels under whatever terms their author chooses. */
 /* The runtime a ρ kernel is linked with: a pool of threads that a sweep is
  * split across. One cell is one expression, so a sweep has no order and any
  * part of it can run on any thread; the only decision is how many parts.

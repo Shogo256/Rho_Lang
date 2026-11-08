@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 /// Computational disruption error states in ρ (RHO) Language
 #[derive(Debug, Clone, PartialEq, Eq)]

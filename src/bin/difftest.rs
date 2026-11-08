@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Differential testing of the compiler against the reference interpreter.
 //!
 //! Random programs, random shapes, random inputs. The compiler and the

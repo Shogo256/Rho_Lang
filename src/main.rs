@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 use rho_lang::codegen::LlvmCodeGen;
 use rho_lang::dag::RhoDag;
 use rho_lang::parser::parse_rho_program;

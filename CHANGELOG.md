@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-11-09
 
 ρ is now offered under the AGPL-3.0 or a commercial license, in place of
 Apache 2.0. An output exception (in NOTICE) leaves the kernels, JAX modules
@@ -8,6 +8,9 @@ and circuits that `rhoc` generates under whatever terms their author
 chooses. COMMERCIAL.md says who needs the commercial license and what it
 can include; CONTRIBUTING.md asks contributors for the right to license
 their work both ways. 1.1.0 and earlier stay under Apache 2.0.
+
+A tag `vX.Y.Z` now runs CI and attaches the Linux and Windows wheels to the
+GitHub release; the PyPI job is gone, since ρ is not published there.
 
 ## 1.1.0 — 2026-11-03
 

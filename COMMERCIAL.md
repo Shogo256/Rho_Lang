@@ -26,7 +26,9 @@ AGPL for organisations that cannot meet it.
 - The right to use, embed and distribute ρ in proprietary products, free of
   the AGPL's obligations
 - Support, with a response time set in the agreement
-- Long-term maintenance of a chosen release
+- Long-term support and maintenance of a chosen release
+- A detailed guide to the syntax and its meaning, beyond the README and
+  the wiki
 - The verification record of a release: the differential-test and sweep
   results behind each claim in the README
 

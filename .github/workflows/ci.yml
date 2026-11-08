@@ -3,6 +3,7 @@ name: ρ (RHO) Language Compiler CI
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
 
@@ -157,13 +158,15 @@ jobs:
         name: wheels-${{ matrix.os }}
         path: dist
 
-  # A tag `vX.Y.Z` publishes the wheels built above. Needs the PYPI_API_TOKEN
-  # secret; without it this job fails and nothing else is affected.
-  publish:
-    name: Publish To PyPI
+  # A tag `vX.Y.Z` attaches the wheels built above to its GitHub release,
+  # creating the release if it is not there yet.
+  release:
+    name: Attach Wheels To The Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: wheels
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
     - uses: actions/download-artifact@v4
@@ -173,9 +176,10 @@ jobs:
         path: dist
 
     - name: Upload
-      uses: PyO3/maturin-action@v1
       env:
-        MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-      with:
-        command: upload
-        args: --non-interactive --skip-existing dist/*
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "ρ ${GITHUB_REF_NAME#v}" --generate-notes
+        gh release upload "$GITHUB_REF_NAME" dist/* --clobber

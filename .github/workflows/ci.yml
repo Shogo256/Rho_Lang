@@ -26,7 +26,7 @@ jobs:
     - name: Install LLVM & Clang
       run: |
         sudo apt-get update
-        sudo apt-get install -y clang llvm verilator
+        sudo apt-get install -y clang llvm verilator qemu-user gcc-aarch64-linux-gnu
 
     - name: Lint (clippy)
       run: cargo clippy --all-targets -- -D warnings
@@ -44,6 +44,16 @@ jobs:
     # kernel is run with and without it and the bits must match.
     - name: Check SIMD Matches The Scalar Reference
       run: cargo test --release vector_and_scalar
+
+    # A kernel built for aarch64, linked statically into a C program and run
+    # under qemu-aarch64, bit for bit at f64 and f32. The test skips where
+    # qemu or the cross toolchain is missing, which here would be a fault.
+    - name: Hold An aarch64 Kernel To The Interpreter Under QEMU
+      shell: bash
+      run: |
+        cargo test --release aarch64_static -- --nocapture 2>&1 | tee aarch64.log
+        grep -q "test result: ok. 1 passed" aarch64.log
+        ! grep -q "aarch64 test skipped" aarch64.log
 
     # Random programs, both widths, both entrypoints, against the interpreter.
     - name: Differential Test The Compiler Against The Interpreter

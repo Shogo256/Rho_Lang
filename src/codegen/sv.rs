@@ -14,12 +14,12 @@
 //!
 //! Every stream carries a valid bit. A stage's lines advance only on a valid
 //! cell, and when a source's cells have all arrived the stage pushes zeros
-//! through for as many cells as its reach, so the last cells come out. A
+//! through for one cell more than its reach, so the last cells come out. A
 //! fold is a stage with one accumulator per line across the folded axis; it
 //! emits a cell whenever a line completes, so its stream is sparse, and what
 //! reads it follows its valids. A scan emits on every cell. Streams of one
 //! origin — the dense inputs, or one fold's output — are aligned by clocks;
-//! two origins in one flow are refused, as is a broadcast.
+//! a flow that mixes origins, or broadcasts, is a replay (below).
 //!
 //! The cells are SystemVerilog `real`: IEEE double in simulation, with the
 //! same libm the interpreter and the kernel call, so Verilator's run is held
@@ -41,8 +41,10 @@
 //! a broadcast makes the round two passes: the first streams the grid
 //! through the folds, the second replays it with their results. A turn —
 //! `⌽ ⍉ ⍴ ↑ ↓` — and `⌷` read their space out of a replay's memory at a
-//! place computed from the cell's coordinates, or from the data. Not yet:
-//! a body of flows inside `⇒`.
+//! place computed from the cell's coordinates, or from the data. A body of
+//! flows inside `⇒` becomes stages of the round. Not yet: a shift of a
+//! lifted value, a flow with no space in it, and in fixed point the
+//! transcendental functions.
 
 use crate::ast::*;
 use crate::error::{HarmonyDisruption, Result};

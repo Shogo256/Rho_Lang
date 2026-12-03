@@ -151,8 +151,8 @@ impl Emitter {
                 let f = match op {
                     FoldOp::Sum => "jnp.sum",
                     FoldOp::Product => "jnp.prod",
-                    FoldOp::Max => "jnp.max",
-                    FoldOp::Min => "jnp.min",
+                    FoldOp::Max => "_fold_max",
+                    FoldOp::Min => "_fold_min",
                 };
                 format!("{f}({x}, axis={a})")
             }
@@ -163,8 +163,8 @@ impl Emitter {
                 let f = match op {
                     FoldOp::Sum => "jnp.cumsum",
                     FoldOp::Product => "jnp.cumprod",
-                    FoldOp::Max => "lax.cummax",
-                    FoldOp::Min => "lax.cummin",
+                    FoldOp::Max => "_scan_max",
+                    FoldOp::Min => "_scan_min",
                 };
                 format!("{f}({x}, axis={a})")
             }
@@ -321,7 +321,7 @@ pub fn emit(block: &ToposBlock, tau: f64, cap: Option<usize>, precision: Precisi
                 }
                 let value = emitter.lower(src, line, &shapes)?;
                 let _ = writeln!(py, "        {t} = {value}");
-                let _ = writeln!(py, "        _moved = jnp.max(jnp.abs({t} - _old))");
+                let _ = writeln!(py, "        _moved = _largest_move({t}, _old)");
                 let _ = writeln!(py, "        _settled = _moved <= _c({})", py_float(tau));
                 let _ = writeln!(py, "        return ({}, _k + 1, _settled)", names.join(", "));
                 let _ = writeln!(py, "    def _go{loops}(state):");
@@ -386,6 +386,33 @@ def _ipow(x, n):
     for _ in range(abs(n)):
         acc = acc * x
     return _c(1.0) / acc if n < 0 else acc
+
+
+# A fold or a scan of max or min walks its line keeping the larger (smaller)
+# of the value and what it holds, so a NaN never wins and an all-NaN line
+# gives the identity, -inf (+inf); jnp.max and lax.cummax propagate a NaN.
+def _fold_max(x, axis):
+    return jnp.max(jnp.where(jnp.isnan(x), _c(-jnp.inf), x), axis=axis)
+
+
+def _fold_min(x, axis):
+    return jnp.min(jnp.where(jnp.isnan(x), _c(jnp.inf), x), axis=axis)
+
+
+def _scan_max(x, axis):
+    return lax.cummax(jnp.where(jnp.isnan(x), _c(-jnp.inf), x), axis=axis)
+
+
+def _scan_min(x, axis):
+    return lax.cummin(jnp.where(jnp.isnan(x), _c(jnp.inf), x), axis=axis)
+
+
+def _largest_move(new, old):
+    """The largest move of a round. A NaN move never counts as the largest,
+    as in the interpreter and the kernel, so it does not stop a loop from
+    settling where every other cell has."""
+    moved = jnp.abs(new - old)
+    return jnp.max(jnp.where(jnp.isnan(moved), _c(0.0), moved))
 
 
 def _residue(a, b):

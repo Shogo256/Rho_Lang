@@ -814,12 +814,40 @@ fn error_rules(source: &str, err: &HarmonyDisruption, line_no: usize) -> Vec<(&'
         // the last flow's target becomes the output
         let all: Vec<&str> = source.lines().collect();
         for (k, l) in all.iter().enumerate().rev() {
-            if let Some(p) = l.rfind('→') {
-                let target = l[p + '→'.len_utf8()..].trim();
+            // the arrow as written: the glyph, or the ASCII `->`
+            let arrow = match (l.rfind('→'), l.rfind("->")) {
+                (Some(a), Some(b)) if b > a => Some(b + 2),
+                (Some(a), _) => Some(a + '→'.len_utf8()),
+                (None, Some(b)) => Some(b + 2),
+                (None, None) => None,
+            };
+            if let Some(after) = arrow {
+                let target = l[after..].trim();
                 if !target.is_empty() && target.chars().all(is_ident_char) {
                     let indent: String = l.chars().take_while(|c| c.is_whitespace()).collect();
                     out.push(("output", vec![], Edit::InsertAfter { line: k + 1, text: format!("{indent}{target} → =") }));
                     break;
+                }
+            }
+        }
+    }
+
+    // a `⇒` into a declared space that nothing has flowed into yet
+    if let HarmonyDisruption::IterateErr { detail, .. } = innermost {
+        if detail.contains("needs a starting value") {
+            let target = line
+                .split(['⇒'])
+                .nth(1)
+                .or_else(|| line.split("=>").nth(1))
+                .map(|t| t.trim().to_string());
+            if let Some(name) = target.filter(|t| !t.is_empty() && t.chars().all(is_ident_char)) {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                for start in names.iter().filter(|k| **k != name && source.contains(&format!("{k}:"))) {
+                    out.push((
+                        "iterate_init",
+                        vec![name.clone()],
+                        Edit::InsertBefore { line: line_no, text: format!("{indent}{start} → {name}") },
+                    ));
                 }
             }
         }

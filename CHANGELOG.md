@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Fixes found while writing a handbook of the compiler. The kernel: a bounded
+call wrote past a smaller intermediate — a fold's result — because its sweep
+was clamped to the call's limit alone, and a fold or gather over a short
+input read past the caller's buffer; a short input is now copied into a
+zeroed buffer of element_count() cells. A whole power named its result with
+a sum with +0, so -0 ^ 1 was +0 and 1 / it +inf. Kept scratch is sized by
+the real width, its first allocation is one exchange, and running out of
+memory stops with a reason. The parser: `! (Y + 1) > (X)` lost its
+brackets, `1e-3` split at its sign, a glyph refused inside an expression
+had line 0 and no hint, `for2` was refused as `for`, columns counted bytes,
+`X → A B` made a space "A B", a shape mismatch always named INPUT, and the
+syntax reference's `NAME:matrix shape dims` was not read at all. `rhoc`
+refuses --fixed, --fuse, --public and --symbol-prefix without the flag they
+need, where they were ignored. The `!` analysis rounds a whole power once
+per multiplication, a library power twice, and a literal to the working
+width. The JAX module's max and min folds and scans, and a round's largest
+move, skip a NaN as the interpreter does. The output and start-value hints
+see more cases, `--dump-dag` tells a shared node from a loop, and difftest
+fails when it compared nothing.
+
 ## 1.2.0 — 2026-11-09
 
 ρ is now offered under the AGPL-3.0 or a commercial license, in place of

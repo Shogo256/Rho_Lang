@@ -34,8 +34,8 @@ python-source = "python"
 module-name = "rho"
 strip = true
 
-# Only the compiler ships. The differential tester, the validator and the
-# negative control are development tools that stay in the repository.
+# Only the compiler ships. The differential tester is a development tool
+# that stays in the repository.
 [[tool.maturin.targets]]
 name = "rhoc"
 kind = "bin"

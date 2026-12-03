@@ -38,7 +38,9 @@ pub fn validate_symbols(input: &str) -> Result<()> {
 
     for (line_idx, line) in code_only.lines().enumerate() {
         let line_num = line_idx + 1;
-        for (col_idx, ch) in line.char_indices() {
+        // The column counts characters, not bytes: a glyph before the fault
+        // took three bytes and pushed the caret off by two.
+        for (col_idx, ch) in line.chars().enumerate() {
             let col_num = col_idx + 1;
 
             if ch.is_ascii_alphanumeric() {
@@ -62,15 +64,26 @@ pub fn check_forbidden_keywords(input: &str) -> Result<()> {
     let forbidden = ["for", "while", "if", "else", "function", "fn", "var", "let", "const", "class", "return"];
     let code_only = remove_comments(input);
 
+    // Whole names only: trimming the letters out of a word refused `for2`
+    // and `if_x` as though they were `for` and `if`.
     for (line_idx, line) in code_only.lines().enumerate() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        for word in words {
-            let clean_word = word.trim_matches(|c: char| !c.is_alphabetic());
-            if forbidden.contains(&clean_word) {
+        let chars: Vec<char> = line.chars().collect();
+        let mut k = 0;
+        while k < chars.len() {
+            if !(chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
+                k += 1;
+            }
+            let word: String = chars[start..k].iter().collect();
+            if forbidden.contains(&word.as_str()) {
                 return Err(HarmonyDisruption::GlyphErr {
-                    symbol: clean_word.to_string(),
+                    symbol: word,
                     line: line_idx + 1,
-                    column: line.find(clean_word).unwrap_or(0) + 1,
+                    column: start + 1,
                 });
             }
         }
@@ -105,6 +118,11 @@ pub fn normalize_ascii_aliases(input: &str) -> String {
         .replace("^.", "↑")
         .replace("_.", "↓")
         .replace("@", "&")
+        // A declaration in words, as the syntax reference has always listed
+        // it: `NAME:matrix shape 4 4`. Only right after a declaration's
+        // colon, so a space may still be called `matrix` or `shape`.
+        .replace(":matrix shape", ":◯ □")
+        .replace(":matrix □", ":◯ □")
 }
 
 /// The program block's statements, each with its line, calls not expanded.
@@ -129,6 +147,21 @@ fn parse_program_lines(program_lines: &ProgramLines, functions: &Functions) -> R
                     HarmonyDisruption::LoweringErr {
                         detail,
                         line: *line_no,
+                    }
+                }
+                // A glyph refused inside an expression (`◇- X`, an empty
+                // side of an arrow) came back as line 0, with no caret and
+                // no hint under it.
+                HarmonyDisruption::GlyphErr { symbol, line: 0, .. } => {
+                    let column = raw
+                        .find(symbol.as_str())
+                        .filter(|_| !symbol.is_empty())
+                        .map(|at| raw[..at].chars().count() + 1)
+                        .unwrap_or_else(|| raw.chars().take_while(|c| c.is_whitespace()).count() + 1);
+                    HarmonyDisruption::GlyphErr {
+                        symbol,
+                        line: *line_no,
+                        column,
                     }
                 }
                 other => other,
@@ -885,9 +918,10 @@ fn parse_line(line: &str) -> Result<Option<Statement>> {
 
     // 2. Constraint Solver: ! (OUTPUT >= 0)
     if let Some(rest) = line.strip_prefix('!') {
-        let expr_str = rest.trim();
-        let expr_str = expr_str.trim_matches(|c| c == '(' || c == ')');
-        let expr = parse_expr(expr_str)?;
+        // parse_expr takes off the parentheses that enclose the whole
+        // claim. Trimming every bracket at both ends turned
+        // `! (Y + 1) > (X)` into `Y + 1) > (X`.
+        let expr = parse_expr(rest.trim())?;
         return Ok(Some(Statement::Constraint(expr)));
     }
 
@@ -945,6 +979,12 @@ fn parse_line(line: &str) -> Result<Option<Statement>> {
             let target_str = parts[1].trim();
             let target = if target_str == "=" {
                 FlowTarget::Equilibrium
+            } else if target_str.is_empty() || target_str.chars().any(char::is_whitespace) {
+                // `X → A B` once made a space called "A B".
+                return Err(HarmonyDisruption::LoweringErr {
+                    detail: format!("a flow goes into one space, not '{target_str}'"),
+                    line: 0,
+                });
             } else {
                 FlowTarget::Var(target_str.to_string())
             };
@@ -1467,10 +1507,11 @@ pub fn parse_expr(expr_str: &str) -> Result<Expr> {
         return Ok(Expr::Var(expr_str.to_string()));
     }
 
+    // Line 0: the caller knows which line this was.
     Err(HarmonyDisruption::GlyphErr {
         symbol: expr_str.to_string(),
-        line: 1,
-        column: 1,
+        line: 0,
+        column: 0,
     })
 }
 
@@ -1508,6 +1549,27 @@ fn find_binary_op_position(s: &str, op: &str) -> Option<usize> {
 /// Whether a `+` or `-` at the end of `before` would be a sign rather than a
 /// binary operator: nothing precedes it, or what does is itself an operator.
 fn is_sign_position(before: &str) -> bool {
+    // An exponent's sign belongs to its number: `1e-3`, `2.5E+4`. Without
+    // this the minus split `1e-3` into a space `1e` and a 3.
+    if let Some(stem) = before.strip_suffix(['e', 'E']) {
+        let start = stem
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_digit() || *c == '.')
+            .last()
+            .map(|(i, _)| i);
+        if let Some(start) = start {
+            let mantissa = &stem[start..];
+            let lead = stem[..start].chars().next_back();
+            if mantissa.chars().any(|c| c.is_ascii_digit())
+                && mantissa.parse::<f64>().is_ok()
+                && !lead.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+    }
+
     let trimmed = before.trim_end();
 
     // An axis index can sit between a glyph and the sign, as in `◈×0 -3.0`.
@@ -1999,7 +2061,7 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
                         if let Some(ref s_shape) = src_shape {
                             if *s_shape != target_shape {
                                 return Err(HarmonyDisruption::DimensionErr {
-                                    space_a: "INPUT".to_string(), // Keep name compatible with error tests
+                                    space_a: format!("{}", crate::symbolic::ExprGlyphs(src)),
                                     shape_a: s_shape.clone(),
                                     space_b: var_name.clone(),
                                     shape_b: target_shape,

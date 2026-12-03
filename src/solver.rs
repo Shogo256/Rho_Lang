@@ -360,7 +360,9 @@ pub fn eval_interval(sym: &Sym) -> Interval {
             lo: 0.0,
             hi: extent.saturating_sub(1) as f64,
         },
-        Sym::Const(v) => Interval::point(*v),
+        // A literal is rounded to the working width before anything reads
+        // it: 0.3 at f32 is 0.30000001192…, not 0.3.
+        Sym::Const(v) => Interval::point(if unit_roundoff() > 1e-10 { *v as f32 as f64 } else { *v }),
         Sym::Add(a, b) => {
             let (a, b) = (eval_interval(a), eval_interval(b));
             rounded(Interval {
@@ -380,7 +382,28 @@ pub fn eval_interval(sym: &Sym) -> Interval {
         Sym::Mul(a, b) if a == b => rounded(square(eval_interval(a))),
         Sym::Mul(a, b) => rounded(mul(eval_interval(a), eval_interval(b))),
         Sym::Div(a, b) => rounded(div(eval_interval(a), eval_interval(b))),
-        Sym::Pow(a, b) => rounded(pow(eval_interval(a), eval_interval(b))),
+        Sym::Pow(a, b) => {
+            let exponent = eval_interval(b);
+            let value = pow(eval_interval(a), exponent);
+            let n = exponent.lo;
+            if exponent.lo == exponent.hi && n == n.trunc() && n.abs() <= 64.0 {
+                // A whole exponent is |n| multiplications, each rounded, and
+                // a reciprocal for a negative one: one rounding for the lot
+                // was too narrow from n = 3 on.
+                let mut out = value;
+                for _ in 0..(n.abs() as usize).max(1) {
+                    out = rounded(out);
+                }
+                if n < 0.0 {
+                    out = rounded(out);
+                }
+                out
+            } else {
+                // Any other exponent goes to the library's pow, which is
+                // not correctly rounded either: two units, as exp and log.
+                library(value)
+            }
+        }
         // Exact: a select never rounds.
         Sym::Max(a, b) => {
             let (a, b) = (eval_interval(a), eval_interval(b));
@@ -487,7 +510,8 @@ pub fn eval_interval(sym: &Sym) -> Interval {
         Sym::Fold { op, .. } => match op {
             // A sum or product of unknown reals is unknown.
             FoldOp::Sum | FoldOp::Product => Interval::UNBOUNDED,
-            // A max or min is one of the operands, so it inherits their range.
+            // A max or min is one of the operands, but the fold keeps no
+            // operand to take a range from, so it is unknown too.
             FoldOp::Max | FoldOp::Min => Interval::UNBOUNDED,
         },
         // A masked value is either the left operand where the test holds, or 0.

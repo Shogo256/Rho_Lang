@@ -223,6 +223,20 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Args, String> {
     if args.lean_program_only && args.emit_lean.is_none() {
         return Err("--lean-program-only needs --emit-lean".to_string());
     }
+    // These were taken and then ignored, so a circuit asked for in fixed
+    // point came out without one and nothing said so.
+    if args.symbol_prefix.is_some() && args.emit_static.is_none() {
+        return Err("--symbol-prefix needs --emit-static".to_string());
+    }
+    if args.fixed.is_some() && args.emit_sv.is_none() {
+        return Err("--fixed needs --emit-sv".to_string());
+    }
+    if args.fuse && args.emit_sv.is_none() {
+        return Err("--fuse needs --emit-sv".to_string());
+    }
+    if !args.public.is_empty() && !args.constant_time {
+        return Err("--public needs --constant-time".to_string());
+    }
     Ok(args)
 }
 

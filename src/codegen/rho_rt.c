@@ -17,6 +17,7 @@
  * caller alone touches nothing shared, and a sweep split across the pool
  * takes the pool for itself until it is done.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,17 +31,32 @@ static void *rt_scratch[RT_MAX_SCRATCH];
 static unsigned long rt_scratch_bytes[RT_MAX_SCRATCH];
 static long rt_scratch_count;
 void *rho_rt_scratch(void **slot, unsigned long bytes) {
-    if (*slot == 0) {
-        *slot = malloc(bytes);
-        if (rt_scratch_count < RT_MAX_SCRATCH) {
-            rt_scratch[rt_scratch_count] = *slot;
-            rt_scratch_bytes[rt_scratch_count++] = bytes;
-        }
+    void *kept = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (kept != 0) return kept;
+    /* Two first calls at once each allocate, and the one that loses the
+     * exchange frees its own: the slot is set once. Out of memory there is
+     * nowhere for the sweep to write, so the process stops with a reason
+     * rather than writing through a null pointer. */
+    void *fresh = malloc(bytes);
+    if (fresh == 0) {
+        fputs("rho kernel: out of memory for its scratch\n", stderr);
+        abort();
     }
-    return *slot;
+    void *expected = 0;
+    if (!__atomic_compare_exchange_n(slot, &expected, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        free(fresh);
+        return expected;
+    }
+    long at = __atomic_fetch_add(&rt_scratch_count, 1, __ATOMIC_ACQ_REL);
+    if (at < RT_MAX_SCRATCH) {
+        rt_scratch[at] = fresh;
+        rt_scratch_bytes[at] = bytes;
+    }
+    return fresh;
 }
 static void rt_free_scratch(void) {
-    for (long i = 0; i < rt_scratch_count; i++) free(rt_scratch[i]);
+    long kept = rt_scratch_count < RT_MAX_SCRATCH ? rt_scratch_count : RT_MAX_SCRATCH;
+    for (long i = 0; i < kept; i++) free(rt_scratch[i]);
     rt_scratch_count = 0;
 }
 
@@ -61,7 +77,8 @@ __attribute__((noinline)) static void rt_burn_stack(unsigned long bytes) {
 /* rho_kernel_zeroize: every byte of kept scratch, then the stack. The
  * scratch stays allocated, so the next call needs no new pages. */
 void rho_rt_zeroize(unsigned long stack_bytes) {
-    for (long i = 0; i < rt_scratch_count; i++) rt_wipe(rt_scratch[i], rt_scratch_bytes[i]);
+    long kept = rt_scratch_count < RT_MAX_SCRATCH ? rt_scratch_count : RT_MAX_SCRATCH;
+    for (long i = 0; i < kept; i++) rt_wipe(rt_scratch[i], rt_scratch_bytes[i]);
     rt_burn_stack(stack_bytes);
 }
 

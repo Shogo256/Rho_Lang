@@ -644,7 +644,7 @@ fn test_bounded_entrypoint_stays_scalar() {
         .unwrap();
 
     let bounded = ir
-        .split("define void @rho_kernel_exec_bounded")
+        .split("define internal void @rho_bounded_body")
         .nth(1)
         .expect("bounded entrypoint");
     let body = bounded.split("\n}").next().unwrap();
@@ -1702,18 +1702,6 @@ fn test_a_whole_exponent_is_repeated_multiplication() {
 }
 
 // --------------------------------------------------------------------------
-// The emitted IR, read back and run without clang. This separates "did the
-// generator mean the right thing" from "did clang build what it was told".
-// --------------------------------------------------------------------------
-
-
-// --------------------------------------------------------------------------
-// Translation validation. Testing says the two agree on the inputs we tried;
-// this says they agree on every input, for a given program and shape.
-// --------------------------------------------------------------------------
-
-
-// --------------------------------------------------------------------------
 // Named functions. The board operations are glyphs because they describe a
 // shape; these are named because they describe a quantity.
 // --------------------------------------------------------------------------
@@ -2317,13 +2305,6 @@ fn test_equilibrium_target_declares_output_in_the_metadata() {
         ]
     );
 }
-
-// --------------------------------------------------------------------------
-// The table entrypoint, read back and proved. The two entrypoints share the
-// lowered body but not the plumbing that hands it buffers, so each is checked
-// on its own — and only the table form can carry a program with two inputs.
-// --------------------------------------------------------------------------
-
 
 // --------------------------------------------------------------------------
 // Fixed points. `expr ⇒ U` sweeps `expr` into U until no cell moves by more
@@ -4651,7 +4632,7 @@ fn test_a_sweep_split_across_threads_gives_the_same_bits() {
     assert!(!ir.contains("@rho_partial"), "{ir}");
     // The bounded entrypoint keeps its inline, single-thread loops.
     let bounded = ir
-        .split("define void @rho_kernel_exec_bounded")
+        .split("define internal void @rho_bounded_body")
         .nth(1)
         .and_then(|s| s.split("\n}").next())
         .unwrap();
@@ -5607,8 +5588,8 @@ fn test_a_vector_step_is_one_register_at_either_precision() {
     assert!(ir32.contains("<8 x float>") && !ir32.contains("<4 x float>"), "{ir32}");
 }
 
-/// The programs of a case, run through the compiled kernel at both
-/// precisions and compared with the interpreter bit for bit.
+/// The programs of a case, run through the compiled kernel on one thread
+/// and split across three, and compared with the interpreter bit for bit.
 fn kernel_matches_interpreter(name: &str, source: &str, inputs: &[(&str, Vec<usize>, Vec<f64>)], out_cells: usize) {
     let block = parse_rho_program(source).unwrap();
     for (threads, grain) in [(1usize, 16384usize), (3, 1)] {
@@ -5792,4 +5773,90 @@ fn test_a_habit_from_another_notation_gets_a_hint_that_gives_the_program_back() 
     }
     assert!(refused > 50, "too few mutations refused to mean anything: {refused}");
     assert!(failures.is_empty(), "{} habits without a hint that gives the program back:\n\n{}", failures.len(), failures.join("\n---\n"));
+}
+
+#[test]
+fn test_a_bounded_call_stays_inside_every_buffer() {
+    // A fold's result has three cells while the call's limit can be twelve:
+    // the limit alone once swept the small intermediate past its end. And a
+    // fold reads its whole operand, so a short input is read as zeros past
+    // the cells the caller owns, never past the caller's buffer.
+    let source = "{\n    INPUT:◯ □ 3 4\n    (◇+1 INPUT) → S\n    (S × S) → T\n    (□1 T + INPUT) → OUTPUT\n    OUTPUT → =\n}";
+    let block = parse_rho_program(source).unwrap();
+    let mut codegen = LlvmCodeGen::new("bounded_small");
+    let ir = codegen.generate_llvm_ir(&block).unwrap();
+    assert!(ir.contains("@llvm.umin.i64(i64 %sweep, i64 3)"), "{ir}");
+    let so_path = "target/bounded_small.so";
+    codegen.compile_to_so(&ir, so_path).unwrap();
+    let lib = rho_lang::dl::Library::open(std::path::Path::new(so_path)).unwrap();
+    let bounded: unsafe extern "C" fn(*const f64, *mut f64, i64) =
+        unsafe { lib.get("rho_kernel_exec_bounded").unwrap() };
+
+    let full: Vec<f64> = (1..=12).map(f64::from).collect();
+    let mut out = vec![0.0; 12];
+    unsafe { bounded(full.as_ptr(), out.as_mut_ptr(), 12) };
+    let mut env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![3, 4], full.clone()));
+    let expected = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert_eq!(out, expected);
+
+    let short: Vec<f64> = (1..=5).map(f64::from).collect();
+    let mut out = vec![0.0; 5];
+    unsafe { bounded(short.as_ptr(), out.as_mut_ptr(), 5) };
+    let mut padded = short.clone();
+    padded.resize(12, 0.0);
+    let mut env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![3, 4], padded));
+    let expected = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert_eq!(out, expected[..5].to_vec());
+}
+
+#[test]
+fn test_a_whole_power_keeps_the_sign_of_zero() {
+    // The interpreter multiplies from 1, so -0 ^ 1 is -0 and 1 / it is -inf;
+    // the kernel once named its result with a sum with +0, which made it +0.
+    kernel_matches_interpreter(
+        "power_of_negative_zero",
+        "{\n    INPUT:◯ □ 8\n    (1.0 / (INPUT ^ 1)) → A\n    (1.0 / (INPUT ^ 3)) → B\n    (A + B) → =\n}",
+        &[("INPUT", vec![8], vec![-0.0, 0.0, 2.0, -3.0, -0.0, 1.0, 0.5, -0.0])],
+        8,
+    );
+}
+
+#[test]
+fn test_the_parser_reads_what_it_once_misread() {
+    // A claim with brackets inside it: every bracket at both ends was trimmed.
+    assert!(parse_rho_program("{\n    X:◯ □ 4\n    (X + 1.0) → Y\n    ! (Y + 1) > (X)\n    Y → =\n}").is_ok());
+    // An exponent's sign belongs to its number.
+    let block = parse_rho_program("{\n    X:◯ □ 4\n    (X × 1e-3) → =\n}").unwrap();
+    let rho_lang::ast::Statement::Flow { src: Expr::BinaryOp { rhs, .. }, .. } = &block.statements[1] else { panic!() };
+    assert!(matches!(rhs.as_ref(), Expr::Number(v) if *v == 1e-3));
+    // A name that starts with a keyword is a name.
+    assert!(parse_rho_program("{\n    for2:◯ □ 4\n    for2 → =\n}").is_ok());
+    assert!(parse_rho_program("{\n    X:◯ □ 4\n    for → =\n}").is_err());
+    // A declaration in words, as the syntax reference lists it.
+    assert!(parse_rho_program("{\n    X:matrix shape 4\n    (X + 1.0) -> =\n}").is_ok());
+    // A flow goes into one space.
+    assert!(parse_rho_program("{\n    X:◯ □ 4\n    X → A B\n    X → =\n}").is_err());
+    // A glyph refused inside an expression names its line.
+    let err = parse_rho_program("{\n    X:◯ □ 4\n    (◇- X) → =\n}").unwrap_err();
+    assert_eq!(err.line(), Some(3), "{err}");
+    // A shape mismatch names what flowed, not INPUT.
+    let err = parse_rho_program("{\n    X:◯ □ 4\n    Y:◯ □ 3\n    X → Y\n    Y → =\n}").unwrap_err();
+    assert!(err.to_string().contains("'X'"), "{err}");
+}
+
+#[test]
+fn test_rhoc_refuses_a_flag_it_would_ignore() {
+    let rhoc = env!("CARGO_BIN_EXE_rhoc");
+    for (flags, says) in [
+        (&["--fixed", "32.16"][..], "--fixed needs --emit-sv"),
+        (&["--fuse"][..], "--fuse needs --emit-sv"),
+        (&["--public", "A"][..], "--public needs --constant-time"),
+        (&["--symbol-prefix", "k"][..], "--symbol-prefix needs --emit-static"),
+    ] {
+        let out = std::process::Command::new(rhoc).arg("examples/matrix_add.rho").args(flags).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(says), "{flags:?}");
+    }
 }

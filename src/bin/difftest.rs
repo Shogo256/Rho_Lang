@@ -877,13 +877,23 @@ fn integer_main(seed: u64, rounds: usize) -> ! {
         println!("  circuit at 32.0: {circuit_compared} compared ({fused_compared} of them fused), {circuit_mismatches} mismatches, {circuit_failed} failed");
     }
     let bad = mismatches + wrapped + lint + circuit_mismatches + circuit_failed;
-    std::process::exit(if bad > 0 { 1 } else { 0 })
+    if compared == 0 && rounds > 0 {
+        println!("nothing was compared: every round was skipped");
+    }
+    std::process::exit(if bad > 0 || (compared == 0 && rounds > 0) { 1 } else { 0 })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let seed = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20260909u64);
     let rounds: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300);
+    // Every leg writes under target/ in the current directory. Run from
+    // anywhere else, each write failed, every round counted as skipped, and
+    // the run passed having compared nothing.
+    if let Err(e) = std::fs::create_dir_all("target") {
+        eprintln!("difftest: cannot make target/ here: {e}");
+        std::process::exit(1);
+    }
     if std::env::var("DIFFTEST_MODQ").is_ok() {
         integer_main(seed, rounds);
     }
@@ -1298,6 +1308,7 @@ fn main() {
             || jax_mismatches > 0
             || jax_failed > 0
             || habits_lost > 0
+            || (compared == 0 && rounds > 0)
         {
             1
         } else {

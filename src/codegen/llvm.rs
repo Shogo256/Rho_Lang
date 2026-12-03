@@ -110,7 +110,6 @@ impl Mode {
     }
 }
 
-/// How one flow's sweep is split between scalar and vector loops.
 /// What a `⇒` round's sweep measures as it writes: the grid being replaced,
 /// and where the largest move so far is kept — one scalar, one vector of
 /// lanes — for the part to reduce when its range is done.
@@ -120,6 +119,7 @@ struct Measure {
     acc_vec: String,
 }
 
+/// How one flow's sweep is split between scalar and vector loops.
 enum Sweep {
     AllScalar,
     Split {
@@ -149,7 +149,6 @@ impl Sweep {
     }
 }
 
-/// What a fold's loops need to know about the axis they walk.
 /// The coordinates of one cell, known from the loops that reach it.
 struct CoordHint {
     idx: String,
@@ -172,6 +171,7 @@ struct AffinePosition {
     terms: Vec<AffineTerm>,
 }
 
+/// What a fold's loops need to know about the axis they walk.
 struct FoldGeometry<'a> {
     op: FoldOp,
     running: bool,
@@ -371,20 +371,19 @@ impl LlvmCodeGen {
         self
     }
 
-    /// Record what the solver proved, so it ships with the kernel.
     /// Compute at the given width.
     pub fn with_precision(mut self, precision: Precision) -> Self {
         self.precision = precision;
         self
     }
 
-    /// Turn vector lowering off and emit only scalar loops.
     /// Cap every `⇒` at this many sweeps.
     pub fn with_max_sweeps(mut self, sweeps: usize) -> Self {
         self.max_sweeps = Some(sweeps);
         self
     }
 
+    /// Turn vector lowering off and emit only scalar loops.
     pub fn without_simd(mut self) -> Self {
         self.simd = false;
         self
@@ -588,6 +587,7 @@ impl LlvmCodeGen {
         }
         ir.push_str("declare ptr @malloc(i64)\n");
         ir.push_str("declare void @free(ptr)\n");
+        ir.push_str("declare ptr @calloc(i64, i64)\n");
         ir.push_str("declare i64 @llvm.umax.i64(i64, i64)\n");
         ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
         ir.push_str("declare i64 @llvm.umin.i64(i64, i64)\n");
@@ -678,8 +678,44 @@ impl LlvmCodeGen {
         // 3. Length-checked C-ABI entrypoint. The two-argument form has to trust
         // the caller to have allocated element_count() doubles; this one clamps
         // the sweep to whatever the caller actually owns.
+        //
+        // A fold, a gather or a turn reads its whole declared space, not just
+        // the first n cells, so a short input is copied into a zeroed buffer
+        // of element_count() cells first: the cells the caller does not own
+        // read as zero, as a shift past the end already did, and nothing is
+        // read past the caller's buffer. The body itself is the internal
+        // @rho_bounded_body, so the copy can be freed after it returns.
+        let bytes = self.precision.bytes();
+        let elements = self.elements;
+        ir.push_str(&format!(
+            "define void @rho_kernel_exec_bounded(ptr %in_ptr, ptr %out_ptr, i64 %n) #0 {{\n\
+             entry:\n\
+             \x20 %in_null = icmp eq ptr %in_ptr, null\n\
+             \x20 br i1 %in_null, label %done, label %go\n\n\
+             go:\n\
+             \x20 %short = icmp ult i64 %n, {elements}\n\
+             \x20 br i1 %short, label %pad, label %direct\n\n\
+             direct:\n\
+             \x20 call void @rho_bounded_body(ptr %in_ptr, ptr %out_ptr, i64 %n)\n\
+             \x20 br label %done\n\n\
+             pad:\n\
+             \x20 %padded = call ptr @calloc(i64 {elements}, i64 {bytes})\n\
+             \x20 %pad_null = icmp eq ptr %padded, null\n\
+             \x20 br i1 %pad_null, label %done, label %copy\n\n\
+             copy:\n\
+             \x20 %owned = mul i64 %n, {bytes}\n\
+             \x20 call void @llvm.memcpy.p0.p0.i64(ptr %padded, ptr %in_ptr, i64 %owned, i1 false)\n\
+             \x20 %out_null = icmp eq ptr %out_ptr, null\n\
+             \x20 %out_into = select i1 %out_null, ptr %in_ptr, ptr %out_ptr\n\
+             \x20 call void @rho_bounded_body(ptr %padded, ptr %out_into, i64 %n)\n\
+             \x20 call void @free(ptr %padded)\n\
+             \x20 br label %done\n\n\
+             done:\n\
+             \x20 ret void\n\
+             }}\n\n"
+        ));
         ir.push_str(
-            "define void @rho_kernel_exec_bounded(ptr %in_ptr, ptr %out_ptr, i64 %n) #0 {\n",
+            "define internal void @rho_bounded_body(ptr %in_ptr, ptr %out_ptr, i64 %n) #0 {\n",
         );
         ir.push_str("entry:\n");
         self.emit_frame(&mut ir);
@@ -920,7 +956,7 @@ impl LlvmCodeGen {
     ) -> String {
         let count = count.max(1);
         let sym = format!("%{label}");
-        if count * 8 > STACK_LIMIT_BYTES {
+        if count * self.precision.bytes() > STACK_LIMIT_BYTES {
             // Kept between calls (see rho_rt_scratch): the size is fixed
             // here, and fresh pages cost more than the sweep at a million
             // cells. Nothing goes on the free list.
@@ -951,10 +987,6 @@ impl LlvmCodeGen {
         sym
     }
 
-    /// Whether the expression reads anything out of order: a rotation or a
-    /// reversal wraps at the end of the axis, and a reshape to more cells
-    /// reads its operand round again. Such lanes are not contiguous, so the
-    /// sweep stays scalar. 📋 A gathered vector path would lift this.
     /// Why a sweep runs one cell at a time, as `explain` says it.
     fn scalar_reason(&self, src: &Expr, result_shape: &[usize], bound: &str) -> String {
         if let Some(turn) = self.turn_kind(src) {
@@ -1045,6 +1077,10 @@ impl LlvmCodeGen {
         }
     }
 
+    /// Whether the expression reads anything out of order: a rotation or a
+    /// reversal wraps at the end of the axis, and a reshape to more cells
+    /// reads its operand round again. Such lanes are not contiguous, so the
+    /// sweep stays scalar.
     fn turns(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Rotate { .. }
@@ -1646,7 +1682,7 @@ impl LlvmCodeGen {
         // sweep below then reads a plain array, so it stays straight-line.
         pred = self.emit_fold_prepass(src, ir, bufs, &pred, counter)?;
 
-        let sweep = self.sweep_length(src, target, bufs);
+        let sweep = self.sweep_length(src, target, bufs, ir, counter);
         let result_shape = self.sweep_shape(src, target);
         // A read that wraps at the end of an axis is not contiguous, so it
         // cannot be vector loaded; nor is a stretched read, unless every
@@ -1926,8 +1962,9 @@ impl LlvmCodeGen {
     /// `expr ⇒ target`: the sweep of `expr`, repeated until no cell moves by
     /// more than 𝜏 or the cap is reached.
     ///
-    /// Each round sweeps into a second buffer, then measures the largest move
-    /// while copying back. So every read inside the sweep sees the finished
+    /// Each round sweeps into a second buffer and measures the largest move
+    /// as it writes; the threaded kernel then swaps the two grids, and the
+    /// bounded one copies back. So every read inside the sweep sees the finished
     /// previous round — the rule `→` gives a shift, and what keeps the vector
     /// path safe here — and the round is a Jacobi step, never a Gauss–Seidel
     /// one. The buffers the loop needs are allocated once, ahead of it.
@@ -1976,7 +2013,7 @@ impl LlvmCodeGen {
             .map(|s| s.iter().product::<usize>())
             .unwrap_or(self.elements)
             .max(1);
-        let length = self.sweep_length(src, &flow_target, bufs);
+        let length = self.sweep_length(src, &flow_target, bufs, ir, counter);
         let elem = self.precision.llvm_type();
         let align = self.precision.bytes();
         let suffix = self.precision.intrinsic_suffix();
@@ -2867,21 +2904,40 @@ impl LlvmCodeGen {
 
     /// How many cells this flow writes: the length of what it flows into,
     /// clamped by a bounded call.
-    fn sweep_length(&self, src: &Expr, target: &FlowTarget, bufs: &Buffers) -> String {
-        // A bounded call carries a runtime limit and stays scalar.
-        if bufs.bound.starts_with('%') {
-            return bufs.bound.clone();
-        }
+    fn sweep_length(
+        &self,
+        src: &Expr,
+        target: &FlowTarget,
+        bufs: &Buffers,
+        ir: &mut String,
+        counter: &mut usize,
+    ) -> String {
         let name = match target {
             FlowTarget::Var(n) => n.clone(),
             FlowTarget::Equilibrium => "OUTPUT".to_string(),
         };
         let shape = Self::expr_shape(src, &self.space_shapes)
             .or_else(|| self.space_shapes.get(&name).cloned());
-        match shape {
-            Some(s) => s.iter().product::<usize>().max(1).to_string(),
-            None => self.elements.to_string(),
+        let cells = match shape {
+            Some(s) => s.iter().product::<usize>().max(1),
+            None => self.elements,
+        };
+        // A bounded call carries a runtime limit and stays scalar. The limit
+        // is at most element_count(), which a smaller intermediate — a fold's
+        // result, say — does not reach, so it is clamped to this flow's own
+        // cells too: the limit alone wrote past the end of such a buffer.
+        if bufs.bound.starts_with('%') {
+            if cells >= self.elements {
+                return bufs.bound.clone();
+            }
+            let clamped = Self::fresh(counter);
+            ir.push_str(&format!(
+                "  {clamped} = call i64 @llvm.umin.i64(i64 {}, i64 {cells})\n",
+                bufs.bound
+            ));
+            return clamped;
         }
+        cells.to_string()
     }
 
     /// Decide how to split one flow's sweep. An aligned split starts its
@@ -2938,8 +2994,7 @@ impl LlvmCodeGen {
             | Expr::Transpose { .. }
             | Expr::Take { .. }
             | Expr::Drop { .. } => 0,
-            // A gather keeps the sweep scalar too; its positions may hold
-            // shifts, whose reach is theirs.
+            // A gather's positions may hold shifts, whose reach is theirs.
             Expr::Gather { index, .. } => self.max_shift_stride(index)?,
             Expr::Call { name, .. } => {
                 return Err(HarmonyDisruption::LoweringErr {
@@ -3008,7 +3063,10 @@ impl LlvmCodeGen {
         if n < 0 {
             ir.push_str(&format!("  {out} = fdiv {ty} {}, {acc}\n", mode.splat(1.0)));
         } else {
-            ir.push_str(&format!("  {out} = fadd {ty} {}, {acc}\n", mode.zero(), ));
+            // The interpreter starts from 1 and multiplies by the base, so the
+            // copy that names the result is a product by one: a sum with +0
+            // turned a -0 base into +0, and 1 / (X ^ 1) into +inf for -0.
+            ir.push_str(&format!("  {out} = fmul {ty} {}, {acc}\n", mode.splat(1.0)));
         }
     }
 
@@ -3132,8 +3190,6 @@ impl LlvmCodeGen {
         Ok(acc)
     }
 
-    /// Whether any read in this expression is stretched, which rules out the
-    /// contiguous vector loads the sweep would otherwise use.
     /// Whether every stretched read in the expression still reads `width`
     /// consecutive cells of its source for `width` consecutive cells of the
     /// result, given a chunk that starts at a multiple of `width`. That holds
@@ -3206,6 +3262,8 @@ impl LlvmCodeGen {
         }
     }
 
+    /// Whether any read in this expression is stretched, which rules out the
+    /// plain contiguous vector loads the sweep would otherwise use.
     fn needs_broadcast(&self, expr: &Expr, result_shape: &[usize], lifts: &[usize]) -> bool {
         match expr {
             Expr::Number(_) => false,

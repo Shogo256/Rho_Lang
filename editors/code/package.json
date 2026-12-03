@@ -6,7 +6,7 @@
   "publisher": "rho-lang",
   "repository": {
     "type": "git",
-    "url": "https://github.com/shogo/rho_lang"
+    "url": "https://github.com/Shogo256/Rho_Lang"
   },
   "engines": {
     "vscode": "^1.75.0"

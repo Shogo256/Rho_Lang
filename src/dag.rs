@@ -152,8 +152,9 @@ impl RhoDag {
         out.push_str("====================================================\n");
 
         if let Some(&eq_idx) = self.node_map.get("EQUILIBRIUM(=)") {
-            let mut visited = std::collections::HashSet::new();
-            self.trace_recursive(eq_idx, 0, &mut out, &mut visited);
+            let mut path = Vec::new();
+            let mut shown = std::collections::HashSet::new();
+            self.trace_recursive(eq_idx, 0, &mut out, &mut path, &mut shown);
         } else {
             out.push_str("[WARNING] EQUILIBRIUM(=) node not found.\n");
         }
@@ -167,12 +168,20 @@ impl RhoDag {
         node_idx: NodeIndex,
         indent: usize,
         out: &mut String,
-        visited: &mut std::collections::HashSet<NodeIndex>,
+        path: &mut Vec<NodeIndex>,
+        shown: &mut std::collections::HashSet<NodeIndex>,
     ) {
         let node = &self.graph[node_idx];
         let pad = "  ".repeat(indent);
-        if !visited.insert(node_idx) {
+        // Only a node on the path down to here feeds on itself. One already
+        // printed elsewhere — INPUT read by two flows — was reported as a
+        // loop too, when it was only shared.
+        if path.contains(&node_idx) {
             out.push_str(&format!("{}[Node] {} (⇒ feeds on itself)\n", pad, node.label));
+            return;
+        }
+        if !shown.insert(node_idx) {
+            out.push_str(&format!("{}[Node] {} (shown above)\n", pad, node.label));
             return;
         }
         out.push_str(&format!("{}[Node] {}\n", pad, node.label));
@@ -181,9 +190,11 @@ impl RhoDag {
             out.push_str(&format!("{}  └─ Expr: {:?}\n", pad, expr));
         }
 
+        path.push(node_idx);
         for parent in self.graph.incoming(node_idx) {
-            self.trace_recursive(parent, indent + 1, out, visited);
+            self.trace_recursive(parent, indent + 1, out, path, shown);
         }
+        path.pop();
     }
 
 }

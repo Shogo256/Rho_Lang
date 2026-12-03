@@ -5860,3 +5860,235 @@ fn test_rhoc_refuses_a_flag_it_would_ignore() {
         assert!(String::from_utf8_lossy(&out.stderr).contains(says), "{flags:?}");
     }
 }
+
+// ------------------------------------------------- targets and vector widths
+
+/// Arithmetic, both shifts, a fold lifted back over its rows, a square root
+/// and a `⇒`: every cell is IEEE arithmetic alone, so every target and every
+/// vector width owes the interpreter's bits.
+const TARGET_ARITHMETIC: &str = "{\n    INPUT:◯ □ 5 13\n    ((INPUT × 1.1) + (▷1INPUT) - (▽0INPUT)) → A\n    (sqrt (abs A)) → S\n    ((S / ((abs INPUT) + 3.7)) + (□1 (◇+1 A))) → B\n    (B × 2.0) → Y\n    ((Y × 0.5) + (INPUT × 0.25)) ⇒ Y\n    (Y + B) → =\n}";
+/// The C library's functions: the bits are the target libm's, not ours.
+const TARGET_LIBRARY: &str = "{\n    INPUT:◯ □ 5 13\n    ((exp (INPUT × 0.1)) + (log ((abs INPUT) + 1.5)) + (sin INPUT) + (cos (INPUT × 3.0))) → =\n}";
+
+/// 65 cells that leave a remainder at every lane count: ordinary values of
+/// both signs, both zeros, and subnormals of both precisions.
+fn target_cells() -> Vec<f64> {
+    let mut cells: Vec<f64> = (0..65).map(|i| ((i * 37 % 101) as f64 - 50.0) * 0.173 + 1.0 / (i as f64 + 3.0)).collect();
+    cells[7] = -0.0;
+    cells[8] = 0.0;
+    cells[20] = 5e-324;
+    cells[21] = -1e-310;
+    cells[40] = 1e-40;
+    cells[41] = -3e-39;
+    cells
+}
+
+/// What the interpreter makes of a program at a precision, as bit patterns.
+fn target_meant(source: &str, precision: Precision) -> Vec<u64> {
+    let block = parse_rho_program(source).unwrap();
+    let options = rho_lang::interp::Options { tau: 0.0, max_sweeps: 8 };
+    let cells = target_cells();
+    match precision {
+        Precision::F64 => {
+            let mut env: Env<f64> = Env::new();
+            env.insert("INPUT".into(), Grid::from(vec![5, 13], cells));
+            let out = rho_lang::interp::interpret_with(&block, &env, &options).unwrap();
+            out["OUTPUT"].cells.iter().map(|v| v.to_bits()).collect()
+        }
+        Precision::F32 => {
+            let mut env: Env<f32> = Env::new();
+            env.insert("INPUT".into(), Grid::from(vec![5, 13], cells.iter().map(|v| *v as f32).collect()));
+            let out = rho_lang::interp::interpret_with(&block, &env, &options).unwrap();
+            out["OUTPUT"].cells.iter().map(|v| u64::from(v.to_bits())).collect()
+        }
+    }
+}
+
+#[test]
+fn test_every_vector_width_gives_the_same_cells() {
+    // A vector step of 16, 32 or 64 bytes is a matter of speed alone: the
+    // cells are the interpreter's at each, at both precisions. That is what
+    // lets a target choose its own width.
+    for (program, source) in [("arith", TARGET_ARITHMETIC), ("lib", TARGET_LIBRARY)] {
+        for precision in [Precision::F64, Precision::F32] {
+            let meant = target_meant(source, precision);
+            let block = parse_rho_program(source).unwrap();
+            for bytes in [16usize, 32, 64] {
+                let name = format!("width_{program}_{}_{bytes}", precision.llvm_type());
+                let mut codegen = LlvmCodeGen::new(&name)
+                    .with_precision(precision)
+                    .with_max_sweeps(8)
+                    .with_vector_bytes(bytes)
+                    .unwrap();
+                let ir = codegen.generate_llvm_ir(&block).unwrap();
+                let lanes = bytes / precision.bytes();
+                assert!(ir.contains(&format!("<{lanes} x {}>", precision.llvm_type())), "{name}: no step of {lanes} lanes");
+                assert!(
+                    codegen.explain().contains(&format!("a vector step is {bytes} bytes, {lanes} lanes of {}", precision.llvm_type())),
+                    "{}",
+                    codegen.explain()
+                );
+                let so_path = format!("target/{name}.so");
+                codegen.compile_to_so(&ir, &so_path).unwrap();
+                let lib = rho_lang::dl::Library::open(std::path::Path::new(&so_path)).unwrap();
+                let got: Vec<u64> = match precision {
+                    Precision::F64 => {
+                        let run: unsafe extern "C" fn(*const f64, *mut f64) = unsafe { lib.get("rho_kernel_exec_with_args").unwrap() };
+                        let (cells, mut out) = (target_cells(), vec![0.0f64; 65]);
+                        unsafe { run(cells.as_ptr(), out.as_mut_ptr()) };
+                        out.iter().map(|v| v.to_bits()).collect()
+                    }
+                    Precision::F32 => {
+                        let run: unsafe extern "C" fn(*const f32, *mut f32) = unsafe { lib.get("rho_kernel_exec_with_args").unwrap() };
+                        let cells: Vec<f32> = target_cells().iter().map(|v| *v as f32).collect();
+                        let mut out = vec![0.0f32; 65];
+                        unsafe { run(cells.as_ptr(), out.as_mut_ptr()) };
+                        out.iter().map(|v| u64::from(v.to_bits())).collect()
+                    }
+                };
+                assert_eq!(got, meant, "{name}");
+            }
+        }
+    }
+    // Any other width is refused, as is a machine the compiler does not know.
+    assert!(LlvmCodeGen::new("w").with_vector_bytes(24).is_err());
+    assert!(LlvmCodeGen::new("w").with_target("armv7-linux-gnueabihf").is_err_and(|why| why.contains("32-bit ARM")));
+    assert!(LlvmCodeGen::new("w").with_target("riscv64-linux-gnu").is_err());
+    // A target brings its own width: one NEON register on aarch64.
+    assert_eq!(LlvmCodeGen::new("w").with_target("aarch64-linux-gnu").unwrap().vector_bytes(), 16);
+    assert_eq!(LlvmCodeGen::new("w").with_target("x86_64-linux-gnu").unwrap().vector_bytes(), 32);
+    assert_eq!(LlvmCodeGen::new("w").with_target("aarch64-linux-gnu").unwrap().with_vector_bytes(32).unwrap().vector_bytes(), 32);
+}
+
+/// The first of these programs that runs.
+fn first_that_runs(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find(|n| std::process::Command::new(n).arg("--version").output().is_ok_and(|o| o.status.success()))
+        .map(|n| n.to_string())
+}
+
+// Needs `qemu-aarch64` and a clang that links for aarch64 (on Ubuntu:
+// `apt install qemu-user gcc-aarch64-linux-gnu`); skipped without them.
+// $RHO_AARCH64_TARGET names another triple, $RHO_AARCH64_SYSROOT a sysroot.
+#[test]
+fn test_an_aarch64_static_kernel_gives_the_interpreters_bits_under_qemu() {
+    let triple = std::env::var("RHO_AARCH64_TARGET").unwrap_or_else(|_| "aarch64-linux-gnu".to_string());
+    let sysroot = std::env::var("RHO_AARCH64_SYSROOT").ok();
+    let Some(qemu) = first_that_runs(&["qemu-aarch64", "qemu-aarch64-static"]) else {
+        eprintln!("qemu-aarch64 not found: aarch64 test skipped");
+        return;
+    };
+    let Some(clang) = first_that_runs(&["clang-22", "clang"]) else {
+        eprintln!("clang not found: aarch64 test skipped");
+        return;
+    };
+    let dir = std::path::Path::new("target/aarch64_static");
+    std::fs::create_dir_all(dir).unwrap();
+    // Link a program against the kernel, statically so that qemu needs no
+    // library path; what clang says when it cannot is the reason to skip.
+    let link = |main: &str, libs: &[&str], out: &str| -> Result<(), String> {
+        let mut command = std::process::Command::new(&clang);
+        command.current_dir(dir).arg(format!("--target={triple}"));
+        if let Some(root) = &sysroot {
+            command.arg(format!("--sysroot={root}"));
+        }
+        let done = command.args(["-static", "-O1", main]).args(libs).args(["-lm", "-pthread", "-o", out]).output().map_err(|e| e.to_string())?;
+        if done.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&done.stderr).lines().find(|l| l.contains("error")).unwrap_or("clang failed").to_string())
+        }
+    };
+    std::fs::write(dir.join("probe.c"), "#include <pthread.h>\n#include <stdio.h>\nint main(void) { puts(\"ok\"); return 0; }\n").unwrap();
+    if let Err(why) = link("probe.c", &[], "probe") {
+        eprintln!("{clang} cannot link for {triple} ({why}): aarch64 test skipped");
+        return;
+    }
+    let ran = std::process::Command::new(&qemu).arg(dir.join("probe")).output();
+    if !ran.as_ref().is_ok_and(|o| o.status.success() && o.stdout == b"ok\n") {
+        eprintln!("{qemu} did not run a program built for {triple}: aarch64 test skipped");
+        return;
+    }
+
+    for (program, source, held) in [("arith", TARGET_ARITHMETIC, true), ("lib", TARGET_LIBRARY, false)] {
+        for precision in [Precision::F64, Precision::F32] {
+            let meant = target_meant(source, precision);
+            let block = parse_rho_program(source).unwrap();
+            let name = format!("{program}_{}", precision.llvm_type());
+            // Every sweep split across three threads, as the differential
+            // test does, so the runtime is exercised on the target too.
+            let mut codegen = LlvmCodeGen::new(&name)
+                .with_precision(precision)
+                .with_max_sweeps(8)
+                .with_threads(3)
+                .with_grain(1)
+                .with_target(&triple)
+                .unwrap();
+            if let Some(root) = &sysroot {
+                codegen = codegen.with_sysroot(root);
+            }
+            let ir = codegen.generate_llvm_ir(&block).unwrap();
+            let lanes = 16 / precision.bytes();
+            assert!(ir.contains(&format!("<{lanes} x {}>", precision.llvm_type())), "{name}: a NEON register holds {lanes} lanes");
+            let lib = format!("lib{name}.a");
+            codegen.compile_to_static(&ir, &dir.join(&lib).to_string_lossy(), "k").unwrap();
+
+            let (cell, word, digits) = match precision {
+                Precision::F64 => ("double", "uint64_t", 16),
+                Precision::F32 => ("float", "uint32_t", 8),
+            };
+            let given: Vec<String> = target_cells()
+                .iter()
+                .map(|v| match precision {
+                    Precision::F64 => format!("0x{:016x}ull", v.to_bits()),
+                    Precision::F32 => format!("0x{:08x}u", (*v as f32).to_bits()),
+                })
+                .collect();
+            let room = codegen.element_count().max(65);
+            let main = format!(
+                "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\nvoid k_exec_with_args(const {cell} *, {cell} *);\nstatic const {word} given[65] = {{{}}};\nstatic {cell} in[{room}], out[{room}];\nint main(void) {{\n    memcpy(in, given, sizeof given);\n    k_exec_with_args(in, out);\n    for (int i = 0; i < 65; i++) {{ {word} b; memcpy(&b, &out[i], sizeof b); printf(\"%0{digits}llx\\n\", (unsigned long long)b); }}\n    return 0;\n}}\n",
+                given.join(", ")
+            );
+            std::fs::write(dir.join(format!("{name}.c")), main).unwrap();
+            link(&format!("{name}.c"), &[&lib], &name).unwrap_or_else(|why| panic!("{name} did not link: {why}"));
+            let out = std::process::Command::new(&qemu).arg(dir.join(&name)).output().unwrap();
+            assert!(out.status.success(), "{name} under {qemu}: {}", String::from_utf8_lossy(&out.stderr));
+            let got: Vec<u64> = String::from_utf8(out.stdout).unwrap().lines().map(|l| u64::from_str_radix(l, 16).unwrap()).collect();
+            assert_eq!(got.len(), 65, "{name}");
+            if held {
+                assert_eq!(got, meant, "{name}: the aarch64 kernel and the interpreter differ");
+            } else {
+                // exp, log, sin and cos are the target C library's: measured
+                // against this machine's, not held to it.
+                let apart = got.iter().zip(&meant).filter(|(g, m)| g != m).count();
+                let furthest = got.iter().zip(&meant).map(|(g, m)| g.abs_diff(*m)).max().unwrap_or(0);
+                eprintln!("aarch64 {name}: {apart} of 65 cells differ from this machine's C library, the furthest by {furthest} ulp");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_rhoc_refuses_what_a_target_cannot_do() {
+    let rhoc = env!("CARGO_BIN_EXE_rhoc");
+    let mut cases = vec![
+        (&["--sysroot", "/nowhere"][..], "--sysroot needs --target"),
+        (&["--vector-bytes", "24"][..], "16, 32 or 64"),
+        (&["--target", "armv7-linux-gnueabihf"][..], "32-bit ARM is not supported"),
+        (&["--target", "riscv64-linux-gnu"][..], "only x86_64 and aarch64"),
+    ];
+    if cfg!(target_arch = "x86_64") {
+        // Another machine's kernel is a static library, and does not run here.
+        cases.push((&["--target", "aarch64-linux-gnu"][..], "add --emit-static"));
+        cases.push((
+            &["--target", "aarch64-linux-gnu", "--emit-static", "target/never.a", "--symbol-prefix", "k", "--run", "A=in.txt"][..],
+            "does not run on this machine",
+        ));
+    }
+    for (flags, says) in cases {
+        let out = std::process::Command::new(rhoc).arg("examples/matrix_add.rho").args(flags).output().unwrap();
+        assert!(!out.status.success(), "{flags:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(says), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

@@ -43,6 +43,9 @@ struct Args {
     no_simd: bool,
     threads: usize,
     portable: bool,
+    target: Option<String>,
+    sysroot: Option<String>,
+    vector_bytes: Option<usize>,
     dump_llvm: bool,
     emit_static: Option<PathBuf>,
     symbol_prefix: Option<String>,
@@ -80,6 +83,12 @@ const OPTIONS: &str = r#"  -o, --output <PATH>
           Threads every sweep is split across; 0 takes one per CPU. The kernel still honours RHO_THREADS in the environment when it runs. [default: 0]
       --portable
           Compile for any x86-64 rather than for this machine. By default the kernel uses every vector width the machine it is built on has.
+      --target <TRIPLE>
+          Build for another machine, e.g. aarch64-linux-gnu: clang is given the triple and never -march=native. x86_64 and aarch64 are supported. A kernel for a machine other than this one is written as a static library only, so --emit-static is required, and --run is refused.
+      --sysroot <PATH>
+          With --target, where clang finds the target's headers and libraries.
+      --vector-bytes <16|32|64>
+          Bytes per vector step, in place of the target's own (32 on x86-64, 16 on aarch64). The cells are the same at every width; the speed is not.
       --dump-llvm
           Display generated LLVM IR
       --emit-static <LIB.a>
@@ -143,6 +152,9 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Args, String> {
         no_simd: false,
         threads: 0,
         portable: false,
+        target: None,
+        sysroot: None,
+        vector_bytes: None,
         dump_llvm: false,
         emit_static: None,
         symbol_prefix: None,
@@ -191,6 +203,9 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--no-simd" => args.no_simd = true,
             "--threads" => args.threads = number(&flag, value(&flag, &mut inline, &mut it)?)?,
             "--portable" => args.portable = true,
+            "--target" => args.target = Some(value(&flag, &mut inline, &mut it)?),
+            "--sysroot" => args.sysroot = Some(value(&flag, &mut inline, &mut it)?),
+            "--vector-bytes" => args.vector_bytes = Some(number(&flag, value(&flag, &mut inline, &mut it)?)?),
             "--dump-llvm" => args.dump_llvm = true,
             "--emit-static" => args.emit_static = Some(PathBuf::from(value(&flag, &mut inline, &mut it)?)),
             "--symbol-prefix" => args.symbol_prefix = Some(value(&flag, &mut inline, &mut it)?),
@@ -233,6 +248,33 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if args.fuse && args.emit_sv.is_none() {
         return Err("--fuse needs --emit-sv".to_string());
+    }
+    if args.sysroot.is_some() && args.target.is_none() {
+        return Err("--sysroot needs --target".to_string());
+    }
+    if let Some(bytes) = args.vector_bytes {
+        if ![16, 32, 64].contains(&bytes) {
+            return Err(format!("--vector-bytes {bytes}: a vector step is 16, 32 or 64 bytes"));
+        }
+    }
+    if let Some(triple) = &args.target {
+        rho_lang::codegen::llvm::Arch::of_triple(triple)?;
+        if rho_lang::codegen::llvm::runs_elsewhere(triple) {
+            // --run loads the kernel into this process, which only a kernel
+            // built for this machine can be.
+            if !args.run.is_empty() || !args.write.is_empty() {
+                return Err(format!(
+                    "--run and --write load the kernel into this process, and a kernel built for {triple} does not run on this machine ({}-{}); build it with --emit-static and run it on the target",
+                    std::env::consts::ARCH,
+                    std::env::consts::OS
+                ));
+            }
+            if args.emit_static.is_none() {
+                return Err(format!(
+                    "--target {triple} builds for another machine, which is written as a static library: add --emit-static LIB.a --symbol-prefix PREFIX"
+                ));
+            }
+        }
     }
     if !args.public.is_empty() && !args.constant_time {
         return Err("--public needs --constant-time".to_string());
@@ -389,6 +431,19 @@ fn run(args: &Args) -> AnyResult<()> {
     if args.portable {
         codegen = codegen.portable();
     }
+    if let Some(triple) = &args.target {
+        codegen = codegen.with_target(triple)?;
+    }
+    if let Some(sysroot) = &args.sysroot {
+        codegen = codegen.with_sysroot(sysroot);
+    }
+    if let Some(bytes) = args.vector_bytes {
+        codegen = codegen.with_vector_bytes(bytes)?;
+    }
+    // A kernel for another machine is a static library alone: a shared one
+    // would need that machine's linker and C library here, and nothing on
+    // this machine could load it.
+    let elsewhere = args.target.as_deref().is_some_and(rho_lang::codegen::llvm::runs_elsewhere);
     let iterates = block
         .statements
         .iter()
@@ -424,8 +479,10 @@ fn run(args: &Args) -> AnyResult<()> {
     }
 
     let out_path = args.output.to_string_lossy();
-    codegen.compile_to_so(&llvm_ir, &out_path)?;
-    println!("  └─ Compilation Successful: Binary emitted to -> {}", out_path);
+    if !elsewhere {
+        codegen.compile_to_so(&llvm_ir, &out_path)?;
+        println!("  └─ Compilation Successful: Binary emitted to -> {}", out_path);
+    }
     if let (Some(lib), Some(prefix)) = (&args.emit_static, &args.symbol_prefix) {
         codegen.compile_to_static(&llvm_ir, &lib.to_string_lossy(), prefix)?;
         println!("  └─ Static library emitted to -> {} (symbols {prefix}_*)", lib.display());

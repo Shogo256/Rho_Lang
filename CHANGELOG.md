@@ -22,6 +22,21 @@ move, skip a NaN as the interpreter does. The output and start-value hints
 see more cases, `--dump-dag` tells a shared node from a loop, and difftest
 fails when it compared nothing.
 
+Kernels for aarch64. `--target <triple>` and `--sysroot <path>` build for
+another machine: clang is given the triple and never `-march=native`, a
+kernel for a machine other than this one is written by `--emit-static` alone,
+with no `.so`, and `--run` is refused with the reason. x86_64 and aarch64 are
+supported, and 32-bit ARM is refused, since its NEON flushes subnormals to
+zero. A vector step is the target's own width — 32 bytes on x86-64, 16 on
+aarch64, where it was 32 everywhere and clang split each step in two — or
+`--vector-bytes 16|32|64`, and `--explain` says which. The cells are the same
+at every width, at f64 and f32, which a test holds; another builds a kernel
+for aarch64, links it into a C program and holds it to the interpreter bit
+for bit under `qemu-aarch64`, skipped where qemu or the cross toolchain is
+missing. `exp`, `log`, `sin` and `cos` are the target C library's and are
+measured, not held: with glibc 2.43 on both sides, 0 of 65 cells differed at
+f64 and at f32.
+
 ## 1.2.0 — 2026-11-09
 
 ρ is now offered under the AGPL-3.0 or a commercial license, in place of

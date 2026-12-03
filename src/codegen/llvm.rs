@@ -20,9 +20,70 @@ const CTX_SLOTS: &str = "@@rho_ctx_slots@@";
 /// so a 1024x1024 grid cannot blow the 8 MB default stack.
 const STACK_LIMIT_BYTES: usize = 64 * 1024;
 
-/// Bytes per vector step: one AVX register, four doubles or eight singles;
-/// clang widens further when the target allows it.
-const VECTOR_BYTES: usize = 32;
+/// The machines a kernel is built for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    /// The machine the compiler itself runs on, when it is one of them.
+    pub fn host() -> Option<Arch> {
+        if cfg!(target_arch = "x86_64") {
+            Some(Arch::X86_64)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(Arch::Aarch64)
+        } else {
+            None
+        }
+    }
+
+    /// The machine a target triple names, by its first component. 32-bit
+    /// ARM is refused rather than tried: its NEON flushes subnormals to
+    /// zero, so a vector step there would not keep the interpreter's bits.
+    pub fn of_triple(triple: &str) -> std::result::Result<Arch, String> {
+        let arch = triple.split('-').next().unwrap_or("");
+        match arch {
+            "x86_64" | "amd64" => Ok(Arch::X86_64),
+            "aarch64" | "arm64" => Ok(Arch::Aarch64),
+            a if a.starts_with("arm") || a.starts_with("thumb") => Err(format!(
+                "--target {triple}: 32-bit ARM is not supported (its NEON flushes subnormals to zero, which would break the bits the interpreter gives); aarch64 is, e.g. aarch64-linux-gnu"
+            )),
+            _ => Err(format!("--target {triple}: only x86_64 and aarch64 are supported, e.g. aarch64-linux-gnu")),
+        }
+    }
+
+    /// Bytes per vector step: one AVX register on x86-64, four doubles or
+    /// eight singles; one NEON register on aarch64, two doubles or four
+    /// singles. clang widens or splits a step where the machine differs.
+    pub fn vector_bytes(self) -> usize {
+        match self {
+            Arch::X86_64 => 32,
+            Arch::Aarch64 => 16,
+        }
+    }
+}
+
+/// Whether a kernel built for this triple cannot be loaded into the
+/// compiler's own process: another machine, another system, or another C
+/// library.
+pub fn runs_elsewhere(triple: &str) -> bool {
+    let Ok(arch) = Arch::of_triple(triple) else { return true };
+    let rest: Vec<&str> = triple.split('-').skip(1).collect();
+    let names = |words: &[&str]| rest.iter().any(|part| words.iter().any(|w| part.starts_with(w)));
+    let system = if names(&["linux"]) {
+        "linux"
+    } else if names(&["darwin", "macos", "apple", "ios"]) {
+        "macos"
+    } else if names(&["windows", "win32", "mingw"]) {
+        "windows"
+    } else {
+        "another"
+    };
+    let other_libc = names(&["android"]) || (names(&["musl"]) != cfg!(target_env = "musl"));
+    Some(arch) != Arch::host() || system != std::env::consts::OS || other_libc
+}
 
 /// Whether a chunk of a flow is lowered one cell at a time or a vector at a time.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,6 +305,12 @@ pub struct LlvmCodeGen {
     /// Compile for the machine at hand (-march=native). Off, the kernel runs
     /// on any x86-64 but with the baseline vector width.
     pub native: bool,
+    /// The triple the kernel is built for; none is the machine at hand.
+    target: Option<String>,
+    /// Where clang finds the target's headers and libraries.
+    sysroot: Option<String>,
+    /// Bytes per vector step when the caller chose them; else the target's.
+    vector_override: Option<usize>,
     /// Cells below which a sweep is not worth splitting and runs on the
     /// calling thread. RHO_GRAIN in the environment overrides it.
     pub grain: usize,
@@ -322,6 +389,9 @@ impl LlvmCodeGen {
             coords: RefCell::new(None),
             threads: 0,
             native: true,
+            target: None,
+            sysroot: None,
+            vector_override: None,
             grain: 16384,
             outlined: RefCell::new(String::new()),
             slots: RefCell::new(BTreeMap::new()),
@@ -350,10 +420,49 @@ impl LlvmCodeGen {
         self
     }
 
-    /// Compile for any x86-64 rather than for this machine.
+    /// Compile for any machine of the kind rather than for this one.
     pub fn portable(mut self) -> Self {
         self.native = false;
         self
+    }
+
+    /// Build for the machine this triple names (x86_64 or aarch64) rather
+    /// than the one at hand: clang is given `--target`, never
+    /// `-march=native`, and a vector step takes the target's width.
+    pub fn with_target(mut self, triple: &str) -> std::result::Result<Self, String> {
+        Arch::of_triple(triple)?;
+        self.target = Some(triple.to_string());
+        Ok(self)
+    }
+
+    /// Where clang looks for the target's headers and libraries.
+    pub fn with_sysroot(mut self, path: &str) -> Self {
+        self.sysroot = Some(path.to_string());
+        self
+    }
+
+    /// Bytes per vector step, 16, 32 or 64, in place of the target's own.
+    /// The cells come out the same at every width.
+    pub fn with_vector_bytes(mut self, bytes: usize) -> std::result::Result<Self, String> {
+        if ![16, 32, 64].contains(&bytes) {
+            return Err(format!("--vector-bytes {bytes}: a vector step is 16, 32 or 64 bytes"));
+        }
+        self.vector_override = Some(bytes);
+        Ok(self)
+    }
+
+    /// The machine the kernel is built for.
+    fn arch(&self) -> Option<Arch> {
+        match &self.target {
+            Some(triple) => Arch::of_triple(triple).ok(),
+            None => Arch::host(),
+        }
+    }
+
+    /// Bytes per vector step: the caller's, else the target's, else an AVX
+    /// register's on a machine the compiler does not know.
+    pub fn vector_bytes(&self) -> usize {
+        self.vector_override.unwrap_or_else(|| self.arch().map_or(32, Arch::vector_bytes))
     }
 
     /// Split even a sweep this short across the threads. The default, 16384
@@ -435,6 +544,22 @@ impl LlvmCodeGen {
             {
                 carried.entry(r).or_default().push(m.target.as_str());
             }
+        }
+        let machine = match (&self.target, self.arch()) {
+            (Some(triple), _) => triple.clone(),
+            (None, Some(Arch::X86_64)) => "this machine (x86_64)".to_string(),
+            (None, Some(Arch::Aarch64)) => "this machine (aarch64)".to_string(),
+            (None, None) => "this machine".to_string(),
+        };
+        if self.simd {
+            out.push_str(&format!(
+                "  a vector step is {} bytes, {} of {}, built for {machine}\n",
+                self.vector_bytes(),
+                plural(self.lanes(), "lane", "lanes"),
+                self.precision.llvm_type(),
+            ));
+        } else {
+            out.push_str(&format!("  no vector steps (--no-simd), built for {machine}\n"));
         }
         let width = shown.iter().map(|&i| notes[i].target.chars().count()).max().unwrap_or(0).max(6);
         out.push_str(&format!("  sweep  line  {:<width$}  {:>7}  plan\n", "target", "cells"));
@@ -1539,7 +1664,7 @@ impl LlvmCodeGen {
 
     /// Lanes per vector step at this precision.
     fn lanes(&self) -> usize {
-        VECTOR_BYTES / self.precision.bytes()
+        self.vector_bytes() / self.precision.bytes()
     }
 
     /// The name a flow's target goes by.
@@ -4603,6 +4728,45 @@ impl LlvmCodeGen {
 
     // --------------------------------------------------------------- backend
 
+    /// What clang is told for the kernel and its runtime alike, whichever
+    /// kind of library they become.
+    fn clang_flags(&self) -> Vec<String> {
+        // The module carries no target triple on purpose, so clang supplies the
+        // host's, or the one `--target` names. That substitution is what
+        // -Woverride-module reports; it is the intended behaviour here, not a
+        // problem to surface on every build.
+        let mut flags: Vec<String> = [
+            "-fPIC",
+            "-O3",
+            // Contraction — fusing a multiply and an add into one rounding —
+            // makes the kernel disagree with the per-operation rounding the
+            // solver models, and with the reference interpreter. Differential
+            // testing found the divergence as a one-ulp mismatch. It holds on
+            // every target: aarch64 always has the fused instruction.
+            "-ffp-contract=off",
+            "-Wno-override-module",
+            "-pthread",
+        ]
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+        if let Some(triple) = &self.target {
+            flags.push(format!("--target={triple}"));
+        }
+        if let Some(sysroot) = &self.sysroot {
+            flags.push(format!("--sysroot={sysroot}"));
+        }
+        // A kernel built where it runs may use every vector width this
+        // machine has; `--portable` gives that up for one that runs on any
+        // x86-64. A kernel built for a named target is never tuned to this
+        // machine, and only x86-64 clang takes `-march=native`: elsewhere
+        // the baseline is what there is.
+        if self.native && self.target.is_none() && cfg!(target_arch = "x86_64") {
+            flags.push("-march=native".to_string());
+        }
+        flags
+    }
+
     /// Compile LLVM IR to a native shared library (.so) using clang
     pub fn compile_to_so(&self, ir_content: &str, output_path: &str) -> std::io::Result<()> {
         let temp_ll = format!("{}.ll", output_path);
@@ -4611,28 +4775,9 @@ impl LlvmCodeGen {
         let temp_rt = format!("{}.rt.c", output_path);
         fs::write(&temp_rt, RUNTIME_C)?;
 
-        // The module carries no target triple on purpose, so clang supplies the
-        // host's. That substitution is what -Woverride-module reports; it is the
-        // intended behaviour here, not a problem to surface on every build.
-        let mut args: Vec<&str> = vec![
-            "-shared",
-            "-fPIC",
-            "-O3",
-            // Contraction — fusing a multiply and an add into one rounding —
-            // makes the kernel disagree with the per-operation rounding the
-            // solver models, and with the reference interpreter. Differential
-            // testing found the divergence as a one-ulp mismatch.
-            "-ffp-contract=off",
-            "-Wno-override-module",
-            "-pthread",
-        ];
-        // The kernel is built where it runs, so it may use every vector
-        // width this machine has; `--portable` gives that up for a .so that
-        // runs on any x86-64. Only x86-64 clang takes `-march=native`; on
-        // other machines the baseline is what there is.
-        if self.native && cfg!(target_arch = "x86_64") {
-            args.push("-march=native");
-        }
+        let flags = self.clang_flags();
+        let mut args: Vec<&str> = vec!["-shared"];
+        args.extend(flags.iter().map(String::as_str));
         args.extend([temp_ll.as_str(), temp_rt.as_str(), "-o", output_path]);
         let status = Command::new("clang-22")
             .args(&args)
@@ -4674,12 +4819,10 @@ impl LlvmCodeGen {
             .map(|f| format!("#define rho_rt_{f} {prefix}_rt_{f}\n"))
             .collect();
         fs::write(&temp_rt, format!("{renames}{RUNTIME_C}"))?;
-        let mut flags: Vec<&str> = vec!["-c", "-fPIC", "-O3", "-ffp-contract=off", "-Wno-override-module", "-pthread"];
-        if self.native && cfg!(target_arch = "x86_64") {
-            flags.push("-march=native");
-        }
+        let flags = self.clang_flags();
         let clang = |input: &str, out: &str| -> std::io::Result<bool> {
-            let mut args = flags.clone();
+            let mut args: Vec<&str> = vec!["-c"];
+            args.extend(flags.iter().map(String::as_str));
             args.extend([input, "-o", out]);
             Ok(Command::new("clang-22").args(&args).status().or_else(|_| Command::new("clang").args(&args).status())?.success())
         };
@@ -4694,7 +4837,15 @@ impl LlvmCodeGen {
             let _ = fs::remove_file(temp_rt);
             Ok(())
         } else {
-            Err(std::io::Error::other(format!("building {output_path} failed; the IR was kept in {temp_ll}")))
+            // The runtime includes the target's C headers, the usual thing
+            // missing when a kernel is built for another machine.
+            let hint = match &self.target {
+                Some(triple) => format!(
+                    "; building for {triple} needs that target's C headers, from a cross toolchain clang finds or from --sysroot"
+                ),
+                None => String::new(),
+            };
+            Err(std::io::Error::other(format!("building {output_path} failed; the IR was kept in {temp_ll}{hint}")))
         }
     }
 

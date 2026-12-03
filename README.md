@@ -5,7 +5,7 @@
 
 ```
    _ __
-  | '_ \      ρ (RHO) 1.2.0
+  | '_ \      ρ (RHO) 1.3.0
   | |_) |     an array language in the line of APL
   | .__/      one source → a native kernel, a JAX module, a circuit
   |_|

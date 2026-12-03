@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2026-12-04
 
 Fixes found while writing a handbook of the compiler. The kernel: a bounded
 call wrote past a smaller intermediate — a fold's result — because its sweep

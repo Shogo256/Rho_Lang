@@ -309,11 +309,14 @@ models round-to-nearest without infinities, subnormals or NaN.
 
 2. **Determinism.** The result does not depend on the number of threads, the
    grain or the run, nor — with `--portable` and the same C library, whose
-   `exp`, `log`, `sin` and `cos` the kernel calls — on the machine. The roll is
+   `exp`, `log`, `sin` and `cos` the kernel calls — on the machine. A kernel
+   built for aarch64 gives the bits one built for x86-64 gives, those four
+   functions apart, and so does a vector step of any width. The roll is
    a hash of the cell's value, so randomness is reproducible. The same source produces
    byte-identical IR. *Checked by:* the threads test (1, 4, 7 and all threads
    give the same bits), the determinism step in CI, the differential test's
-   split sweeps.
+   split sweeps, the vector-width test (16, 32 and 64 bytes), and an aarch64
+   kernel held to the interpreter under `qemu-aarch64` on every push.
 
 3. **No data-dependent control flow.** Every cell evaluates the same
    expression; there are no branches, so no instruction sequence depends on

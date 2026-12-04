@@ -49,5 +49,6 @@ Developer License or with ρ under the AGPL.
 
 ## Contact
 
-Shogo Toda, Ackermann Computing — shogo.ip.che.256@gmail.com. Say who you
-are, what you would build with ρ, and how it would be shipped or offered.
+Shogo Toda, Ackermann Computing — ackermanncomputing.license@gmail.com. Say
+who you are, what you would build with ρ, and how it would be shipped or
+offered.

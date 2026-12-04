@@ -21,16 +21,31 @@ Ackermann Computing, replaces the AGPL for organisations that cannot meet it.
 - Using the kernels, modules and circuits `rhoc` generates: the output
   exception leaves them yours, under either license.
 
-## What it can include
+## What is offered
 
-- The right to use, embed and distribute ρ in proprietary products, free of
-  the AGPL's obligations
+Two things, each available without the other.
+
+### Developer License
+
+For organisations that build ρ into what they ship. It replaces the AGPL.
+
+- The right to use, embed and distribute ρ's compiler, interpreter and
+  Python package in proprietary products, free of the AGPL's obligations
+- The right to offer ρ, or a modified ρ, over a network without releasing
+  its source
+- Every release published during the term
+
+### Assurance
+
+For organisations that must show their results are right. It comes with a
+Developer License or with ρ under the AGPL.
+
+- The verification record of a release: the differential-test and sweep
+  results behind each claim in the README
 - Support, with a response time set in the agreement
 - Long-term support and maintenance of a chosen release
 - A detailed guide to the syntax and its meaning, beyond the README and
   the wiki
-- The verification record of a release: the differential-test and sweep
-  results behind each claim in the README
 
 ## Contact
 

@@ -5885,9 +5885,12 @@ fn target_cells() -> Vec<f64> {
 
 /// What the interpreter makes of a program at a precision, as bit patterns.
 fn target_meant(source: &str, precision: Precision) -> Vec<u64> {
+    target_meant_of(source, precision, target_cells())
+}
+
+fn target_meant_of(source: &str, precision: Precision, cells: Vec<f64>) -> Vec<u64> {
     let block = parse_rho_program(source).unwrap();
     let options = rho_lang::interp::Options { tau: 0.0, max_sweeps: 8 };
-    let cells = target_cells();
     match precision {
         Precision::F64 => {
             let mut env: Env<f64> = Env::new();
@@ -6067,6 +6070,169 @@ fn test_an_aarch64_static_kernel_gives_the_interpreters_bits_under_qemu() {
             }
         }
     }
+    // And whatever floating-point control the program it is linked into
+    // has set, over cells that include NaN and both infinities.
+    any_control_gives_the_same_cells(&clang, Some((&triple, sysroot.as_deref())), Some(&qemu), dir);
+}
+
+/// What a kernel must not take from its caller: one program each for
+/// rounding and subnormals, for the greater and the lesser, and for making
+/// NaN out of numbers.
+const CONTROL_PROGRAMS: [(&str, &str); 3] = [
+    ("round", "{\n    INPUT:◯ □ 5 13\n    ((INPUT × 0.5) + (INPUT × INPUT) + (INPUT / 3.0)) → =\n}"),
+    ("order", "{\n    INPUT:◯ □ 5 13\n    ((INPUT ⌈ -0.0) ⌊ (▷1INPUT)) → =\n}"),
+    ("nan", "{\n    INPUT:◯ □ 5 13\n    ((INPUT - INPUT) + (INPUT / INPUT) + (sqrt INPUT)) → =\n}"),
+];
+
+/// The target cells, with a NaN of each sign and both infinities among them.
+fn control_cells() -> Vec<f64> {
+    let mut cells = target_cells();
+    cells[2] = f64::NAN;
+    cells[3] = -f64::NAN;
+    cells[30] = f64::INFINITY;
+    cells[31] = f64::NEG_INFINITY;
+    cells
+}
+
+/// The program a kernel is linked into for `any_control_gives_the_same_cells`:
+/// it sets the control register, calls the kernel, reads the register back
+/// and prints both. The first call is under flush-to-zero, so that is what
+/// the pool's threads are made under.
+const CONTROL_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+void k_exec_with_args(const CELL *, CELL *);
+static const WORD given[65] = {GIVEN};
+static CELL in[ROOM], out[ROOM];
+#if defined(__aarch64__)
+static uint64_t get(void) { uint64_t v; __asm__ __volatile__("mrs %0, fpcr" : "=r"(v)); return v; }
+static void set(uint64_t v) { __asm__ __volatile__("msr fpcr, %0" : : "r"(v)); }
+#define USUAL 0ull
+#define CONTROL 0xffffffffull
+static const uint64_t states[] = {1ull << 24, 0, 1ull << 22, 2ull << 22, 3ull << 22, 0x700};
+#else
+static uint64_t get(void) { uint32_t v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
+static void set(uint64_t v) { uint32_t w = (uint32_t)v; __asm__ __volatile__("ldmxcsr %0" : : "m"(w)); }
+#define USUAL 0x1f80ull
+#define CONTROL 0xffc0ull
+static const uint64_t states[] = {0x9fc0, 0x1f80, 0x5f80, 0x3f80, 0x7f80, 0x1900};
+#endif
+static const char *names[] = {"flush", "usual", "up", "down", "zero", "trap"};
+int main(void) {
+    memcpy(in, given, sizeof given);
+    for (int s = 0; s < 6; s++) {
+        set(states[s]);
+        /* A machine may not have a control bit at all (traps, on most arm). */
+        int held = (get() & CONTROL) == states[s];
+        k_exec_with_args(in, out);
+        int back = (get() & CONTROL) == (held ? states[s] : (get() & CONTROL));
+        set(USUAL);
+        printf("state %s %s %s\n", names[s], held ? "set" : "absent", back ? "restored" : "changed");
+        for (int i = 0; i < 65; i++) { WORD b; memcpy(&b, &out[i], sizeof b); printf("%llx\n", (unsigned long long)b); }
+    }
+    return 0;
+}
+"#;
+
+/// Build each control program as a static kernel for `target` (this machine
+/// when none), link it into the harness, run it — under `runner` when the
+/// target is not this machine — and hold every state's cells to the usual
+/// state's, bit for bit, and the usual state's to the interpreter's, a NaN
+/// being a NaN whatever its sign and payload.
+fn any_control_gives_the_same_cells(clang: &str, target: Option<(&str, Option<&str>)>, runner: Option<&str>, dir: &std::path::Path) {
+    let machine = target.map_or("host", |(triple, _)| triple);
+    for (program, source) in CONTROL_PROGRAMS {
+        for precision in [Precision::F64, Precision::F32] {
+            let meant = target_meant_of(source, precision, control_cells());
+            let block = parse_rho_program(source).unwrap();
+            let name = format!("control_{program}_{}", precision.llvm_type());
+            let mut codegen = LlvmCodeGen::new(&name).with_precision(precision).with_max_sweeps(8).with_threads(3).with_grain(1);
+            if let Some((triple, sysroot)) = target {
+                codegen = codegen.with_target(triple).unwrap();
+                if let Some(root) = sysroot {
+                    codegen = codegen.with_sysroot(root);
+                }
+            }
+            let ir = codegen.generate_llvm_ir(&block).unwrap();
+            let lib = format!("lib{name}.a");
+            codegen.compile_to_static(&ir, &dir.join(&lib).to_string_lossy(), "k").unwrap();
+
+            let (cell, word, nan): (&str, &str, fn(u64) -> bool) = match precision {
+                Precision::F64 => ("double", "uint64_t", |b| f64::from_bits(b).is_nan()),
+                Precision::F32 => ("float", "uint32_t", |b| f32::from_bits(b as u32).is_nan()),
+            };
+            let given: Vec<String> = control_cells()
+                .iter()
+                .map(|v| match precision {
+                    Precision::F64 => format!("0x{:016x}ull", v.to_bits()),
+                    Precision::F32 => format!("0x{:08x}u", (*v as f32).to_bits()),
+                })
+                .collect();
+            let main = CONTROL_HARNESS
+                .replace("CELL", cell)
+                .replace("WORD", word)
+                .replace("GIVEN", &given.join(", "))
+                .replace("ROOM", &codegen.element_count().max(65).to_string());
+            std::fs::write(dir.join(format!("{name}.c")), main).unwrap();
+            let mut link = std::process::Command::new(clang);
+            link.current_dir(dir);
+            if let Some((triple, sysroot)) = target {
+                link.arg(format!("--target={triple}")).arg("-static");
+                if let Some(root) = sysroot {
+                    link.arg(format!("--sysroot={root}"));
+                }
+            }
+            let linked = link.args(["-O1", &format!("{name}.c"), &lib, "-lm", "-pthread", "-o", &name]).output().unwrap();
+            assert!(linked.status.success(), "{machine} {name} did not link: {}", String::from_utf8_lossy(&linked.stderr));
+            let binary = std::fs::canonicalize(dir.join(&name)).unwrap();
+            let out = match runner {
+                Some(runner) => std::process::Command::new(runner).arg(&binary).output().unwrap(),
+                None => std::process::Command::new(&binary).output().unwrap(),
+            };
+            // A kernel that makes a NaN while the caller traps on one dies here.
+            assert!(out.status.success(), "{machine} {name}: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+
+            let text = String::from_utf8(out.stdout).unwrap();
+            let mut states: Vec<(String, Vec<u64>)> = Vec::new();
+            for line in text.lines() {
+                if let Some(state) = line.strip_prefix("state ") {
+                    let said: Vec<&str> = state.split(' ').collect();
+                    assert_eq!(said[2], "restored", "{machine} {name}: the caller's control after a call under {}", said[0]);
+                    if said[1] == "absent" {
+                        eprintln!("{machine} {name}: this machine has no control for {}, so it ran as usual", said[0]);
+                    }
+                    states.push((said[0].to_string(), Vec::new()));
+                } else {
+                    states.last_mut().unwrap().1.push(u64::from_str_radix(line, 16).unwrap());
+                }
+            }
+            assert_eq!(states.len(), 6, "{machine} {name}");
+            let usual = states.iter().find(|(state, _)| state == "usual").unwrap().1.clone();
+            assert_eq!(usual.len(), 65, "{machine} {name}");
+            for (i, (got, want)) in usual.iter().zip(&meant).enumerate() {
+                assert!(got == want || (nan(*got) && nan(*want)), "{machine} {name} cell {i}: kernel {got:x} interpreter {want:x}");
+            }
+            for (state, cells) in &states {
+                assert_eq!(cells, &usual, "{machine} {name}: under {state} the kernel gave other bits");
+            }
+        }
+    }
+}
+
+/// A kernel linked into a program computes under that program's
+/// floating-point control unless it sets its own: flush-to-zero from
+/// -ffast-math, another rounding mode, a trap on an invalid operation.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn test_a_kernel_gives_the_same_cells_under_any_fp_control() {
+    let Some(clang) = first_that_runs(&["clang-22", "clang"]) else {
+        eprintln!("clang not found: control test skipped");
+        return;
+    };
+    let dir = std::path::Path::new("target/fp_control");
+    std::fs::create_dir_all(dir).unwrap();
+    any_control_gives_the_same_cells(&clang, None, None, dir);
 }
 
 #[test]

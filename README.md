@@ -5,7 +5,7 @@
 
 ```
    _ __
-  | '_ \      ρ (RHO) 1.3.0
+  | '_ \      ρ (RHO) 1.3.1
   | |_) |     an array language in the line of APL
   | .__/      one source → a native kernel, a JAX module, a circuit
   |_|
@@ -303,7 +303,10 @@ models round-to-nearest without infinities, subnormals or NaN.
    sweep split across threads. The circuit gives them too, in `real` and in
    fixed point. The JAX module gives them where XLA allows, and stays within
    one ulp at the scale of the space where XLA reorders a fold or uses its own
-   `exp`. *Checked by:* a differential test that compiles random programs on
+   `exp`. A NaN is the one cell held as a value rather than as bits: where
+   the interpreter gives a NaN the kernel gives a NaN, and its sign, its
+   payload and whether it is quiet are the machine's (x86-64 makes a negative
+   one, aarch64 a positive one). *Checked by:* a differential test that compiles random programs on
    every push and compares them with the interpreter bit for bit; a circuit
    leg through Verilator; a JAX test with measured tolerances.
 
@@ -311,12 +314,23 @@ models round-to-nearest without infinities, subnormals or NaN.
    grain or the run, nor — with `--portable` and the same C library, whose
    `exp`, `log`, `sin` and `cos` the kernel calls — on the machine. A kernel
    built for aarch64 gives the bits one built for x86-64 gives, those four
-   functions apart, and so does a vector step of any width. The roll is
+   functions and a NaN's sign and payload apart, and so does a vector step of
+   any width. Nor does it depend on the floating-point control of the program
+   the kernel is linked into: every entrypoint saves the caller's control,
+   computes under round-to-nearest with subnormals kept and every exception
+   masked, and puts the caller's back, so a program built with `-ffast-math`,
+   one that changed the rounding, or one that traps on an invalid operation
+   gets the same cells and its own control back. The register is written only
+   when it is not already the default. The caller's exception flags stay
+   raised; whether the kernel adds its own is not specified. The roll is
    a hash of the cell's value, so randomness is reproducible. The same source produces
    byte-identical IR. *Checked by:* the threads test (1, 4, 7 and all threads
    give the same bits), the determinism step in CI, the differential test's
-   split sweeps, the vector-width test (16, 32 and 64 bytes), and an aarch64
-   kernel held to the interpreter under `qemu-aarch64` on every push.
+   split sweeps, the vector-width test (16, 32 and 64 bytes), an aarch64
+   kernel held to the interpreter under `qemu-aarch64` on every push, and the
+   control test, which calls kernels on both machines under flush-to-zero,
+   each rounding mode and trapping exceptions, over cells that include NaN
+   and both infinities.
 
 3. **No data-dependent control flow.** Every cell evaluates the same
    expression; there are no branches, so no instruction sequence depends on

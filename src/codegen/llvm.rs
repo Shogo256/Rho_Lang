@@ -721,7 +721,11 @@ impl LlvmCodeGen {
         ir.push_str("declare void @rho_rt_run(ptr, ptr, i64, i64, i64)\n");
         ir.push_str("declare ptr @rho_rt_scratch(ptr, i64)\n");
         ir.push_str("declare void @rho_rt_zeroize(i64)\n");
-        ir.push_str("declare i64 @rho_rt_parts()\n\n");
+        ir.push_str("declare i64 @rho_rt_parts()\n");
+        // The floating-point control the body computes under: the caller's
+        // is saved and the default set before the body, and put back after.
+        ir.push_str("declare i64 @rho_rt_fp_enter()\n");
+        ir.push_str("declare void @rho_rt_fp_leave(i64)\n\n");
 
         // What the last call's `⇒` loops did: how many sweeps in all, and
         // whether every one of them stopped on the tolerance rather than on
@@ -821,7 +825,9 @@ impl LlvmCodeGen {
              \x20 %short = icmp ult i64 %n, {elements}\n\
              \x20 br i1 %short, label %pad, label %direct\n\n\
              direct:\n\
+             \x20 %fp_direct = call i64 @rho_rt_fp_enter()\n\
              \x20 call void @rho_bounded_body(ptr %in_ptr, ptr %out_ptr, i64 %n)\n\
+             \x20 call void @rho_rt_fp_leave(i64 %fp_direct)\n\
              \x20 br label %done\n\n\
              pad:\n\
              \x20 %padded = call ptr @calloc(i64 {elements}, i64 {bytes})\n\
@@ -832,7 +838,9 @@ impl LlvmCodeGen {
              \x20 call void @llvm.memcpy.p0.p0.i64(ptr %padded, ptr %in_ptr, i64 %owned, i1 false)\n\
              \x20 %out_null = icmp eq ptr %out_ptr, null\n\
              \x20 %out_into = select i1 %out_null, ptr %in_ptr, ptr %out_ptr\n\
+             \x20 %fp_padded = call i64 @rho_rt_fp_enter()\n\
              \x20 call void @rho_bounded_body(ptr %padded, ptr %out_into, i64 %n)\n\
+             \x20 call void @rho_rt_fp_leave(i64 %fp_padded)\n\
              \x20 call void @free(ptr %padded)\n\
              \x20 br label %done\n\n\
              done:\n\
@@ -840,7 +848,7 @@ impl LlvmCodeGen {
              }}\n\n"
         ));
         ir.push_str(
-            "define internal void @rho_bounded_body(ptr %in_ptr, ptr %out_ptr, i64 %n) #0 {\n",
+            "define internal void @rho_bounded_body(ptr %in_ptr, ptr %out_ptr, i64 %n) #1 {\n",
         );
         ir.push_str("entry:\n");
         self.emit_frame(&mut ir);
@@ -929,6 +937,9 @@ impl LlvmCodeGen {
 
         // No target-cpu pin in the IR: clang is told the machine, or not.
         ir.push_str("attributes #0 = { nounwind uwtable }\n");
+        // A body is never inlined into its entrypoint: nothing it computes
+        // may be moved to before the control is set or after it is put back.
+        ir.push_str("attributes #1 = { noinline nounwind uwtable }\n");
 
         Ok(ir.replace(CTX_SLOTS, &self.slot_count.get().to_string()))
     }
@@ -1511,7 +1522,11 @@ impl LlvmCodeGen {
                 ir.push_str(&format!("  store ptr {sym}, ptr {at}\n"));
             }
         }
+        // Every cell is computed inside the body, and the body is the one
+        // place the control is changed around, so every way out restores it.
+        ir.push_str("  %rho.fp = call i64 @rho_rt_fp_enter()\n");
         ir.push_str("  call void @rho_body(ptr %rho.ctx)\n");
+        ir.push_str("  call void @rho_rt_fp_leave(i64 %rho.fp)\n");
         for ptr in &bufs.heap {
             ir.push_str(&format!("  call void @free(ptr {ptr})\n"));
         }
@@ -1521,7 +1536,7 @@ impl LlvmCodeGen {
     /// The flows, once, reading the spaces from the call's table. Every
     /// sweep in it is outlined into a part and run on the pool.
     fn emit_shared_body(&self, block: &ToposBlock, ir: &mut String) -> Result<()> {
-        ir.push_str("define internal void @rho_body(ptr %rho.ctx) #0 {\n");
+        ir.push_str("define internal void @rho_body(ptr %rho.ctx) #1 {\n");
         ir.push_str("entry:\n");
         let mut map = BTreeMap::new();
         for (slot, name) in self.space_shapes.keys().enumerate() {
@@ -4814,7 +4829,7 @@ impl LlvmCodeGen {
         let temp_rt = format!("{output_path}.rt.c");
         let (kernel_o, rt_o) = (format!("{output_path}.kernel.o"), format!("{output_path}.rt.o"));
         fs::write(&temp_ll, ir)?;
-        let renames: String = ["scratch", "zeroize", "run", "parts"]
+        let renames: String = ["scratch", "zeroize", "run", "parts", "fp_enter", "fp_leave"]
             .iter()
             .map(|f| format!("#define rho_rt_{f} {prefix}_rt_{f}\n"))
             .collect();

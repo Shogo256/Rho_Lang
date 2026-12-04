@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.3.1 — 2026-12-04
+
+A kernel no longer computes under its caller's floating-point control. Linked
+into a program built with `-ffast-math`, a kernel had its subnormals flushed
+to zero, on x86-64 and on aarch64 alike; under another rounding mode it gave
+other bits; and where the caller trapped on an invalid operation it died
+making a NaN. Every entrypoint now saves the control register (MXCSR, FPCR),
+sets round-to-nearest with subnormals kept and every exception masked, runs,
+and puts the caller's control back; the pool's threads are set the same. The
+register is read first and written only when it is not already the default.
+The caller's exception flags stay raised, and whether the kernel adds its own
+is not specified.
+
+The guarantee says what it always meant about NaN: every cell but a NaN is
+held bit for bit, and a NaN is held as a NaN — its sign, its payload and
+whether it is quiet are the machine's. Measured: a NaN made by arithmetic is
+`fff8…` on x86-64 and `7ff8…` on aarch64.
+
+A new test calls kernels for this machine and for aarch64 under
+flush-to-zero, each rounding mode and trapping exceptions, over cells that
+include NaN and both infinities and through `⌈` and `⌊`, and checks that the
+caller's control comes back.
+
 ## 1.3.0 — 2026-12-04
 
 Fixes found while writing a handbook of the compiler. The kernel: a bounded

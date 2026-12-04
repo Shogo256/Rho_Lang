@@ -82,6 +82,56 @@ void rho_rt_zeroize(unsigned long stack_bytes) {
     rt_burn_stack(stack_bytes);
 }
 
+/* The floating-point control a kernel computes under. A kernel linked into
+ * a program inherits whatever that program left in the control register: a
+ * program built with -ffast-math flushes subnormals to zero from its first
+ * instruction, another may have changed the rounding or asked for a signal
+ * on an invalid operation. Under any of those the kernel's bits are no
+ * longer the interpreter's, or it dies making a NaN it was asked to make.
+ *
+ * So every entrypoint saves the control, sets the default — round to
+ * nearest, subnormals kept, every exception masked — runs, and puts the
+ * caller's control back. The register is read first and written only when
+ * it is not already the default, since a write to it stops the pipeline on
+ * some cores and the usual caller has never touched it.
+ *
+ * The exception flags are not part of this: a flag the caller had raised
+ * stays raised, and whether the kernel adds its own is not specified (most
+ * of a sweep runs on other threads, whose flags the caller never sees). */
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+/* MXCSR: denormals-are-zero, the six masks, the rounding mode, flush-to-zero;
+ * the low six bits are the flags. */
+#define RT_FP_CONTROL 0xffc0u
+#define RT_FP_DEFAULT 0x1f80u
+unsigned long rho_rt_fp_enter(void) {
+    unsigned int was = _mm_getcsr();
+    if ((was & RT_FP_CONTROL) != RT_FP_DEFAULT) _mm_setcsr((was & ~RT_FP_CONTROL) | RT_FP_DEFAULT);
+    return was;
+}
+void rho_rt_fp_leave(unsigned long was) {
+    if (((unsigned int)was & RT_FP_CONTROL) != RT_FP_DEFAULT)
+        _mm_setcsr((_mm_getcsr() & ~RT_FP_CONTROL) | ((unsigned int)was & RT_FP_CONTROL));
+}
+#elif defined(__aarch64__)
+/* FPCR is control alone (the flags are in FPSR), and its default is zero. */
+unsigned long rho_rt_fp_enter(void) {
+    unsigned long was;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(was));
+    if (was != 0) {
+        unsigned long zero = 0;
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(zero));
+    }
+    return was;
+}
+void rho_rt_fp_leave(unsigned long was) {
+    if (was != 0) __asm__ __volatile__("msr fpcr, %0" : : "r"(was));
+}
+#else
+unsigned long rho_rt_fp_enter(void) { return 0; }
+void rho_rt_fp_leave(unsigned long was) { (void)was; }
+#endif
+
 #if defined(_WIN32)
 
 typedef void (*rho_part_fn)(long lo, long hi, long part, void *ctx);
@@ -155,6 +205,10 @@ static void rt_take_parts(unsigned long gen) {
 
 static void *rt_worker(void *arg) {
     (void)arg;
+    /* A worker is made inside a call, after the control is set, and a new
+     * thread starts with its maker's; said again here so that it does not
+     * rest on that. */
+    (void)rho_rt_fp_enter();
     long seen = 0;
     for (;;) {
         long g;

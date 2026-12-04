@@ -1,5 +1,5 @@
 ρ (RHO) Language
-Copyright 2026 Shogo Toda
+Copyright 2026 Shogo Toda (Ackermann Computing)
 
 ρ is available under either of two licenses:
 
@@ -7,6 +7,9 @@ Copyright 2026 Shogo Toda
     together with the output exception below; or
   - a commercial license from Shogo Toda, trading as Ackermann Computing
     (see COMMERCIAL.md).
+
+Ackermann Computing is the name Shogo Toda does business under; the
+licensor, under either license, is Shogo Toda.
 
 Versions up to and including 1.1.0 were released under the Apache License,
 Version 2.0, and stay available under it. Later versions are not.

@@ -6226,13 +6226,16 @@ fn any_control_gives_the_same_cells(clang: &str, target: Option<(&str, Option<&s
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn test_a_kernel_gives_the_same_cells_under_any_fp_control() {
-    let Some(clang) = first_that_runs(&["clang-22", "clang"]) else {
-        eprintln!("clang not found: control test skipped");
+    // The program around the kernel is built by this environment's own C
+    // compiler, as the static-library test's is: a clang from elsewhere on
+    // the path can link against one C library and load another.
+    let Some(cc) = first_that_runs(&["cc"]) else {
+        eprintln!("cc not found: control test skipped");
         return;
     };
     let dir = std::path::Path::new("target/fp_control");
     std::fs::create_dir_all(dir).unwrap();
-    any_control_gives_the_same_cells(&clang, None, None, dir);
+    any_control_gives_the_same_cells(&cc, None, None, dir);
 }
 
 #[test]

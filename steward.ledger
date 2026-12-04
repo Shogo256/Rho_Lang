@@ -25,8 +25,9 @@ files = src/ast.rs
 files = src/parser.rs
 files = src/error.rs
 files = src/lib.rs
+files = src/hint.rs
 standard = ρ's grammar and glyphs (README.md)
-verify = cargo test --release --offline --test compiler_test -- parse alias disruption names_its_line rejected
+verify = cargo test --release --offline --test compiler_test -- parse alias disruption names_its_line rejected hint
 recheck = 2027-04-23
 
 [analysis]

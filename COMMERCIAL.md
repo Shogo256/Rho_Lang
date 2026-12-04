@@ -2,8 +2,8 @@
 
 ρ is free under the AGPL-3.0, with an exception that leaves what `rhoc`
 generates — kernels, JAX modules, circuits — under whatever terms you choose
-(see [NOTICE](NOTICE)). A commercial license from Shogo Toda replaces the
-AGPL for organisations that cannot meet it.
+(see [NOTICE](NOTICE)). A commercial license from Shogo Toda, trading as
+Ackermann Computing, replaces the AGPL for organisations that cannot meet it.
 
 ## When you need one
 
@@ -34,5 +34,5 @@ AGPL for organisations that cannot meet it.
 
 ## Contact
 
-Shogo Toda — shogo.ip.che.256@gmail.com. Say who you are, what you would
-build with ρ, and how it would be shipped or offered.
+Shogo Toda, Ackermann Computing — shogo.ip.che.256@gmail.com. Say who you
+are, what you would build with ρ, and how it would be shipped or offered.

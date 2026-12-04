@@ -17,8 +17,9 @@ Additional permission under section 7 of the GNU Affero General Public
 License, version 3:
 
 The files that rhoc generates from a ρ program — LLVM IR and the shared
-libraries and objects built from it, JAX modules, SystemVerilog circuits,
-and any other file the compiler writes as the translation of that program —
+libraries, static libraries and objects built from it, JAX modules,
+SystemVerilog circuits, and any other file the compiler writes as the
+translation of that program —
 are not covered by this License merely because ρ produced them, and neither
 are the parts of ρ that rhoc copies into them. You may use, license and
 distribute such files under terms of your choice.

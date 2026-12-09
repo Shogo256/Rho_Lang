@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — 2026-12-10
 
 A choice. `◐ C A B` (ASCII `<?> C A B`) is A's cell where C holds and B's
 where it does not, the chosen value passed through untouched, so an infinity
@@ -59,6 +59,9 @@ A faster grade. The runtime's radix sort moves each key with its position,
 eleven bits at a time, with every digit's counts from one read of the line:
 a million random doubles grade in 56 ms on an i7-8550U, from 70 (`qsort` of
 the positions: 201).
+
+The CI's actions run on Node 24: checkout v7, upload-artifact v7,
+download-artifact v8.
 
 ## 1.5.0 — 2026-12-09
 

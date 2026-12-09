@@ -346,9 +346,13 @@ long rho_rt_parts(void) { return rt_parts; }
  * sorted by key: each cell becomes an unsigned integer whose order is the
  * grade's (the sign bit flipped for a positive number, every bit for a
  * negative one, -0 taken as +0, the order reversed for a falling grade, and
- * every NaN the largest key of all), and the keys are radix-sorted a byte
- * at a time from the lowest, which keeps equal keys in their order. */
+ * every NaN the largest key of all), and the keys, each with its position,
+ * are radix-sorted eleven bits at a time from the lowest, which keeps equal
+ * keys in their order. The counts for every digit come from one read of the
+ * line, and a digit every key shares is skipped. */
 #define RHO_GRADE_RADIX_FROM 64
+#define RHO_GRADE_DIGIT 11
+#define RHO_GRADE_BUCKETS (1 << RHO_GRADE_DIGIT)
 #define RHO_GRADE(NAME, T, U, BITS)                                                \
 static int NAME##_before(T x, T y, int down) {                                     \
     int nx = x != x, ny = y != y;                                                  \
@@ -365,60 +369,78 @@ static U NAME##_key(T x, int down) {                                            
     U key = (bits & top) ? (U)~bits : (U)(bits ^ top);                             \
     return down ? (U)~key : key;                                                   \
 }                                                                                  \
+typedef struct { U key; long at; } NAME##_pair;                                    \
+enum { NAME##_passes = (BITS + RHO_GRADE_DIGIT - 1) / RHO_GRADE_DIGIT };           \
 void NAME(const T *src, T *dst, long outer, long extent, long inner, int down) {   \
     if (extent <= 0) return;                                                       \
-    long *order = malloc(sizeof(long) * (size_t)extent * 2);                       \
-    T *line = malloc(sizeof(T) * (size_t)extent);                                  \
-    U *keys = extent >= RHO_GRADE_RADIX_FROM                                       \
-        ? malloc(sizeof(U) * (size_t)extent * 2) : 0;                              \
-    if (order == 0 || line == 0 || (extent >= RHO_GRADE_RADIX_FROM && keys == 0)) {\
+    int radix = extent >= RHO_GRADE_RADIX_FROM;                                    \
+    long *order = radix ? 0 : malloc(sizeof(long) * (size_t)extent * 2);           \
+    T *line = radix ? 0 : malloc(sizeof(T) * (size_t)extent);                      \
+    NAME##_pair *pairs = radix                                                     \
+        ? malloc(sizeof(NAME##_pair) * (size_t)extent * 2) : 0;                    \
+    long (*count)[RHO_GRADE_BUCKETS] = radix                                       \
+        ? malloc(sizeof(long) * RHO_GRADE_BUCKETS * NAME##_passes) : 0;            \
+    if (radix ? (pairs == 0 || count == 0) : (order == 0 || line == 0)) {          \
         fprintf(stderr, "rho: out of memory for a grade of %ld cells\n", extent);  \
         abort();                                                                   \
     }                                                                              \
-    long *spare = order + extent;                                                  \
     for (long o = 0; o < outer; o++) {                                             \
         for (long t = 0; t < inner; t++) {                                         \
             long base = o * extent * inner + t;                                    \
+            if (radix) {                                                           \
+                NAME##_pair *from = pairs, *to = pairs + extent;                   \
+                memset(count, 0, sizeof(long) * RHO_GRADE_BUCKETS * NAME##_passes); \
+                for (long k = 0; k < extent; k++) {                                \
+                    U key = NAME##_key(src[base + k * inner], down);               \
+                    from[k].key = key;                                             \
+                    from[k].at = k;                                                \
+                    for (int p = 0; p < NAME##_passes; p++)                        \
+                        count[p][(key >> (p * RHO_GRADE_DIGIT)) & (RHO_GRADE_BUCKETS - 1)]++; \
+                }                                                                  \
+                for (int p = 0; p < NAME##_passes; p++) {                          \
+                    int shift = p * RHO_GRADE_DIGIT;                               \
+                    long *c = count[p];                                            \
+                    /* a digit every key shares moves nothing */                  \
+                    if (c[(from[0].key >> shift) & (RHO_GRADE_BUCKETS - 1)] == extent) \
+                        continue;                                                  \
+                    long sum = 0;                                                  \
+                    for (int b = 0; b < RHO_GRADE_BUCKETS; b++) {                  \
+                        long n = c[b];                                             \
+                        c[b] = sum;                                                \
+                        sum += n;                                                  \
+                    }                                                              \
+                    for (long k = 0; k < extent; k++) {                            \
+                        NAME##_pair v = from[k];                                   \
+                        to[c[(v.key >> shift) & (RHO_GRADE_BUCKETS - 1)]++] = v;   \
+                    }                                                              \
+                    NAME##_pair *swap = from; from = to; to = swap;                \
+                }                                                                  \
+                for (long k = 0; k < extent; k++)                                  \
+                    dst[base + k * inner] = (T)from[k].at;                         \
+                continue;                                                          \
+            }                                                                      \
+            long *spare = order + extent;                                          \
             for (long k = 0; k < extent; k++) {                                    \
                 line[k] = src[base + k * inner];                                   \
                 order[k] = k;                                                      \
             }                                                                      \
             long *from = order, *to = spare;                                       \
-            if (keys != 0) {                                                       \
-                U *kf = keys, *kt = keys + extent;                                 \
-                for (long k = 0; k < extent; k++) kf[k] = NAME##_key(line[k], down); \
-                for (int shift = 0; shift < BITS; shift += 8) {                    \
-                    long count[257] = {0};                                         \
-                    for (long k = 0; k < extent; k++)                              \
-                        count[((kf[k] >> shift) & 0xff) + 1]++;                    \
-                    if (count[((kf[0] >> shift) & 0xff) + 1] == extent) continue;  \
-                    for (int b = 0; b < 256; b++) count[b + 1] += count[b];        \
-                    for (long k = 0; k < extent; k++) {                            \
-                        long at = count[(kf[k] >> shift) & 0xff]++;                \
-                        kt[at] = kf[k];                                            \
-                        to[at] = from[k];                                          \
+            for (long width = 1; width < extent; width *= 2) {                     \
+                for (long lo = 0; lo < extent; lo += 2 * width) {                  \
+                    long mid = lo + width < extent ? lo + width : extent;          \
+                    long hi = lo + 2 * width < extent ? lo + 2 * width : extent;   \
+                    long i = lo, j = mid, w = lo;                                  \
+                    while (i < mid && j < hi) {                                    \
+                        /* the right one first only when strictly before */      \
+                        if (NAME##_before(line[from[j]], line[from[i]], down))     \
+                            to[w++] = from[j++];                                   \
+                        else                                                       \
+                            to[w++] = from[i++];                                   \
                     }                                                              \
-                    U *ks = kf; kf = kt; kt = ks;                                  \
-                    long *swap = from; from = to; to = swap;                       \
+                    while (i < mid) to[w++] = from[i++];                           \
+                    while (j < hi) to[w++] = from[j++];                            \
                 }                                                                  \
-            } else {                                                               \
-                for (long width = 1; width < extent; width *= 2) {                 \
-                    for (long lo = 0; lo < extent; lo += 2 * width) {              \
-                        long mid = lo + width < extent ? lo + width : extent;      \
-                        long hi = lo + 2 * width < extent ? lo + 2 * width : extent; \
-                        long i = lo, j = mid, w = lo;                              \
-                        while (i < mid && j < hi) {                                \
-                            /* the right one first only when strictly before */  \
-                            if (NAME##_before(line[from[j]], line[from[i]], down)) \
-                                to[w++] = from[j++];                               \
-                            else                                                   \
-                                to[w++] = from[i++];                               \
-                        }                                                          \
-                        while (i < mid) to[w++] = from[i++];                       \
-                        while (j < hi) to[w++] = from[j++];                        \
-                    }                                                              \
-                    long *swap = from; from = to; to = swap;                       \
-                }                                                                  \
+                long *swap = from; from = to; to = swap;                           \
             }                                                                      \
             for (long k = 0; k < extent; k++)                                      \
                 dst[base + k * inner] = (T)from[k];                                \
@@ -426,7 +448,8 @@ void NAME(const T *src, T *dst, long outer, long extent, long inner, int down) {
     }                                                                              \
     free(order);                                                                   \
     free(line);                                                                    \
-    free(keys);                                                                    \
+    free(pairs);                                                                   \
+    free(count);                                                                   \
 }
 RHO_GRADE(rho_rt_grade_f64, double, unsigned long long, 64)
 RHO_GRADE(rho_rt_grade_f32, float, unsigned int, 32)

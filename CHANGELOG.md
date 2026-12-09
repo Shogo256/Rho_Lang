@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.5.0 — 2026-12-09
+
+A state carried along an axis. `⍀0 XS → X { flows }` runs the flows once for
+each item of XS, in order: what `◈` does for `+ × ⌈ ⌊`, for any flows — a
+state machine, a decay that stops while an alarm is up, a sum capped from
+both sides. A space the body writes that was there before the walk is
+carried from item to item and holds the last item's value after it; a space
+the body writes first is the item's own, and where the program reads it
+after the walk it holds every item's value, laid along the walked axis. The
+body may shift, fold, grade and call functions; it may not end the program,
+iterate, or change a carried space's shape, and it may not read an item's
+own space before the item writes it. The kernel runs the items one after
+another on the calling thread, every buffer made before the loop; the JAX
+module makes the walk a `lax.scan`; the circuit refuses it with the line.
+examples/cusum.rho is BPU's change detector — an EWMA baseline that learns
+only from what it calls normal, two capped one-sided sums, an alarm with
+hysteresis — and a test holds it to the same detector in Rust, alarm for
+alarm and bit for bit. `--explain` says how many sweeps an item takes.
+
+Order. `⍋X` and `⍒X` grade each line of a space along an axis: the positions
+that put it in rising or falling order, stably, -0 equal to +0 and a NaN
+after every number whichever way. With `⌷` a grade sorts a line, and with
+`↑` it keeps its K largest. The kernel's runtime merge-sorts a short line
+and radix-sorts a long one by a key whose order is the grade's; both are
+held to the interpreter over ties, NaNs and both zeros. `--constant-time`
+refuses a grade of a space that is not public; the circuit refuses a grade.
+ASCII: `<|` `>|` for `⍋` `⍒`, `\.` for `⍀`.
+
+A miscompiled shift. A shift of a space larger than every input and the
+output — a comparison stretched to `[4, 6]` from `[4, 1]` and `[1, 6]`, an
+outer product — read zero past the first `element_count()` cells, since the
+test for a read past the end measured against the kernel's element count
+rather than the space's own length: `◇+0 (GE - ▽1 GE)` gave the sum of GE
+alone. The interpreter was right. Found by BPU, whose zscreen worked round
+it; a bounded call now fills such a space whole as well. The differential
+test builds a space larger than the grid in one rank-2 program in four and
+reads it shifted along either axis, and with the fix taken out it finds the
+fault within 150 programs; it also walks INPUT in one program in four, and
+grades in its expressions.
+
+Two faults of the circuit, there since 1.3, that the changed programs of
+the differential test brought out. A `⇒` whose starting grid was made of
+two folds — captured and replayed, so late to the loop — and whose round
+read a turn of a space from outside the loop never finished a round: that
+turn's replay began streaming before the loop had its grid, and in the
+clock the first round's start cleared the stage behind it the loop counted
+one cell too many. A replay inside a loop now waits for a round to have
+begun. And Verilator gathers the constants of a sum of reals to the front,
+even with its optimiser off, so `(a + 49) + b` was simulated as
+`49 + (a + b)` and rounded otherwise; a literal in a `real` circuit now
+reaches the arithmetic through a function Verilator does not inline. A
+fixed-point circuit was not affected by the second: its sums are of
+integers.
+
 ## 1.3.1 — 2026-12-04
 
 A kernel no longer computes under its caller's floating-point control. Linked

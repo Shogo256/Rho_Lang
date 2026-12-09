@@ -2578,8 +2578,8 @@ fn emit_walk_declarations(sv: &mut String, w: &Walk, numbers: Numbers) {
         let _ = writeln!(sv, "  {ty} wy{k}_{hid};  // {h} after the walk");
         let _ = writeln!(sv, "  logic wyv{k}_{hid};");
     }
-    for g in 0..w.groups.len() {
-        let _ = writeln!(sv, "  logic wv{k}_{g};  // the round's streams of {:?}", w.groups[g]);
+    for (g, shape) in w.groups.iter().enumerate() {
+        let _ = writeln!(sv, "  logic wv{k}_{g};  // the round's streams of {shape:?}");
     }
     let _ = writeln!(sv, "  logic ws{k};  // a round starts: the body's stages begin afresh");
     let _ = writeln!(sv, "  logic wcur{k};  // which buffer of the carried spaces the round reads");

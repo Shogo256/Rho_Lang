@@ -327,6 +327,12 @@ fn expression(
                 // Any space at all reshapes to the wanted shape, reading
                 // round when it is short and cut short when it is long.
                 3 => format!("({} ⍴ {})", dims_of(want), spaces[rng.below(spaces.len())].0),
+                // A grade, and a line read in the order it gives: ties
+                // (a floor, an `ind`, a fold's zeros) and NaNs (a root or
+                // a log of a negative) test the order's stability and its
+                // rule for NaN.
+                4 => format!("({}{axis}{name})", ["⍋", "⍒"][rng.below(2)]),
+                5 => format!("(({}{axis}{name}) ⌷ {name})", ["⍋", "⍒"][rng.below(2)]),
                 _ => format!("({}{axis}{name})", ["▷", "▽"][rng.below(2)]),
             }
         }
@@ -566,6 +572,31 @@ fn program(rng: &mut Rng, dims: &str, shape: &[usize]) -> (String, Option<Vec<us
             }
             body.push_str(&format!("    {update} ⇒ {name}\n"));
         }
+    }
+
+    // One program in four walks INPUT along an axis, item by item: a space
+    // of the item's shape, started from a fold of INPUT, is carried from
+    // item to item, and a space of each item's own is kept in its history,
+    // which has INPUT's shape again. The body reads the item, the carry and
+    // anything else of the item's shape, through any form the generator
+    // has — so a fold, a shift or a grade runs once per item.
+    if rng.below(4) == 0 {
+        let axis = rng.below(shape.len());
+        let item_shape = rho_lang::ast::shape_without_axis(shape, axis);
+        let fold = ["◇+", "◇>", "◇<"][rng.below(3)];
+        body.push_str(&format!("    ({fold}{axis} INPUT) → CARRY\n"));
+        spaces.push(("CARRY".to_string(), item_shape.clone()));
+        let mut inside: Vec<(String, Vec<usize>)> =
+            spaces.iter().filter(|(_, s)| *s == item_shape).cloned().collect();
+        inside.push(("ITEM".to_string(), item_shape.clone()));
+        let first = expression(rng, 2, &inside, &item_shape);
+        inside.push(("OWN".to_string(), item_shape.clone()));
+        let second = expression(rng, 2, &inside, &item_shape);
+        body.push_str(&format!("    ⍀{axis} INPUT → ITEM {{\n"));
+        body.push_str(&format!("        {first} → OWN\n"));
+        body.push_str(&format!("        (({second}) + (CARRY × 0.5)) → CARRY\n"));
+        body.push_str("    }\n");
+        spaces.push(("OWN".to_string(), shape.to_vec()));
     }
 
     // One rank-2 program in four builds a space larger than every input and
@@ -952,6 +983,7 @@ fn main() {
     let mut refused = 0usize;
     let mut unsound = 0usize;
     let mut lifting = 0usize;
+    let (mut walking, mut grading) = (0usize, 0usize);
     let (mut habits_refused, mut habits_restored, mut habits_lost) = (0usize, 0usize, 0usize);
     // The JAX leg: every program compared is also run as the JAX module and
     // held to the interpreter, within rounding (XLA orders some folds its own
@@ -1254,6 +1286,12 @@ fn main() {
         if source.contains("(□") {
             lifting += 1;
         }
+        if source.contains('⍀') {
+            walking += 1;
+        }
+        if source.contains('⍋') || source.contains('⍒') {
+            grading += 1;
+        }
         if jax_leg {
             let feed: Vec<Vec<f64>> = jax_inputs(&block)
                 .iter()
@@ -1306,7 +1344,7 @@ fn main() {
     println!(
         "seed {seed}: compared {compared} ({two_inputs} with two inputs, {iterating} iterating, \
          {stepping} through a function, \
-         {lifting} stretching through a lift), skipped {skipped}, refused by the interpreter \
+         {lifting} stretching through a lift, {walking} walking, {grading} grading), skipped {skipped}, refused by the interpreter \
          alone {refused}, mismatches {mismatches}, f32 mismatches {narrow_mismatches}, \
          claims checked {claims_checked} ({proofs_checked} proved constraints, \
          {derived_unproved} of {derived} derived ones left open), unsound {unsound}"

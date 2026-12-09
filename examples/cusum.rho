@@ -1,0 +1,66 @@
+{
+    /* CUSUM change detection over a stream, its state carried from one
+       sample to the next by a walk.
+
+       A baseline mean and variance learn from what the detector calls
+       normal: 1/(n+1) for the first 256 samples, then 1/256. Two one-sided
+       sums measure the drift past half a standard deviation, capped at 16σ.
+       The alarm rises when either sum passes 8σ after the first 256 samples
+       and falls when both are back under 1σ; while it is up, the baseline
+       stands still.
+
+       The state comes in as inputs and leaves as spaces a caller can read
+       (MEAN, VAR, UP, DOWN, SEEN, ALARM), so one block of samples hands it
+       to the next. FLAG is ALARM after each sample, one per sample.
+
+       A choice between two values is written with `ind`: `(C × A) + ((1.0
+       - C) × B)` is A where C is 1 and B where it is 0. Write `(A × B) op C`
+       with the parentheses: ρ reads right to left. */
+    XS:◯ □ 4096 1
+    MEAN0:◯ □ 1
+    VAR0:◯ □ 1
+    UP0:◯ □ 1
+    DOWN0:◯ □ 1
+    SEEN0:◯ □ 1
+    ALARM0:◯ □ 1
+
+    MEAN0 → MEAN
+    VAR0 → VAR
+    UP0 → UP
+    DOWN0 → DOWN
+    SEEN0 → SEEN
+    ALARM0 → ALARM
+
+    ⍀0 XS → X {
+        (ind (SEEN == 0.0)) → FIRST
+        (1.0 / ((SEEN ⌊ 255.0) + 1.0)) → ALPHA
+        (X - MEAN) → D
+        (sqrt VAR) → SIGMA
+        (0.5 × SIGMA) → SLACK
+        (16.0 × SIGMA) → CEIL
+        ((((UP + D) - SLACK) ⌈ 0.0) ⌊ CEIL) → UPN
+        ((((DOWN - D) - SLACK) ⌈ 0.0) ⌊ CEIL) → DOWNN
+
+        /* the alarm, with hysteresis */
+        (ind (UPN < SIGMA)) × (ind (DOWNN < SIGMA)) → CALM
+        (ind (SEEN >= 256.0)) × ((ind (UPN > (8.0 × SIGMA))) ⌈ (ind (DOWNN > (8.0 × SIGMA)))) → RISE
+        ((ALARM × (1.0 - CALM)) + ((1.0 - ALARM) × RISE)) → ALARMN
+
+        /* the baseline learns only from what is normal */
+        (MEAN + (ALPHA × D)) → MEANL
+        ((1.0 - ALPHA) × (VAR + (ALPHA × (D × D)))) → VARL
+        ((ALARMN × MEAN) + ((1.0 - ALARMN) × MEANL)) → MEANN
+        ((ALARMN × VAR) + ((1.0 - ALARMN) × VARL)) → VARN
+
+        /* the first sample only sets the mean */
+        ((FIRST × X) + ((1.0 - FIRST) × MEANN)) → MEAN
+        ((FIRST × VAR) + ((1.0 - FIRST) × VARN)) → VAR
+        ((FIRST × UP) + ((1.0 - FIRST) × UPN)) → UP
+        ((FIRST × DOWN) + ((1.0 - FIRST) × DOWNN)) → DOWN
+        ((FIRST × ALARM) + ((1.0 - FIRST) × ALARMN)) → ALARM
+        (SEEN + 1.0) → SEEN
+        ALARM → FLAG
+    }
+
+    FLAG → =
+}

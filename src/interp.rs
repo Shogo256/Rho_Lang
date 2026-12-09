@@ -125,11 +125,84 @@ pub fn interpret_with<S: Numeric>(
             Statement::Iterate { prelude, src, target } => {
                 iterate(prelude, src, target, &mut env, options, line)?;
             }
+            Statement::Walk { source, axis, item, body, lines, kept } => {
+                walk(source, *axis, item, body, lines, kept, &mut env, options, line)?;
+            }
             _ => {}
         }
     }
 
     Ok(env)
+}
+
+/// `⍀ XS → X { body }`: the body's flows, top to bottom, once for each item
+/// of XS in order along the axis. A space the body writes that was there
+/// before carries over from one item to the next; each item's own spaces
+/// are gathered into their histories.
+#[allow(clippy::too_many_arguments)]
+fn walk<S: Numeric>(
+    source: &str,
+    axis: Option<usize>,
+    item: &str,
+    body: &[Statement],
+    lines: &[usize],
+    kept: &[(String, String)],
+    env: &mut Env<S>,
+    options: &Options,
+    line: usize,
+) -> Result<()> {
+    let source_grid = env
+        .get(source)
+        .ok_or_else(|| HarmonyDisruption::SpaceErr { space_name: source.to_string(), line })?
+        .clone();
+    let (a, items) = walk_axis(&source_grid.shape, axis)
+        .ok_or_else(|| err(line, format!("{:?} has no axis to walk", source_grid.shape)))?;
+    let item_shape = walk_item_shape(&source_grid.shape, a);
+    let mut histories: Vec<Option<Grid<S>>> = vec![None; kept.len()];
+    for i in 0..items {
+        let cells = (0..item_shape.iter().product::<usize>().max(1))
+            .map(|c| source_grid.cells[walk_item_cell(&source_grid.shape, a, i, c)].clone())
+            .collect();
+        env.insert(item.to_string(), Grid { shape: item_shape.clone(), cells });
+        for (flow, body_line) in body.iter().zip(lines) {
+            if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+                let value = eval(src, env, options.tau, *body_line)?;
+                if let Some(held) = env.get(t) {
+                    if !t.ends_with(WALK_STEP) && held.shape != value.shape {
+                        return Err(HarmonyDisruption::DimensionErr {
+                            space_a: "walk body".to_string(),
+                            shape_a: value.shape,
+                            space_b: t.clone(),
+                            shape_b: held.shape.clone(),
+                            line: *body_line,
+                        });
+                    }
+                }
+                env.insert(t.clone(), value);
+            }
+        }
+        for ((step, _), history) in kept.iter().zip(histories.iter_mut()) {
+            let value = env
+                .get(step)
+                .ok_or_else(|| HarmonyDisruption::SpaceErr { space_name: step.clone(), line })?;
+            let grid = history.get_or_insert_with(|| {
+                let shape = walk_history_shape(&source_grid.shape, a, &value.shape)
+                    .unwrap_or_else(|| vec![items]);
+                Grid::zeros(shape)
+            });
+            for (c, cell) in value.cells.iter().enumerate() {
+                let at = walk_history_cell(&value.shape, a, items, i, c);
+                grid.cells[at] = cell.clone();
+            }
+        }
+    }
+    for ((step, history), grid) in kept.iter().zip(histories) {
+        if let Some(grid) = grid {
+            env.insert(history.clone(), grid);
+        }
+        let _ = step;
+    }
+    Ok(())
 }
 
 /// `expr ⇒ target`: sweep until no cell moves by more than 𝜏, or the cap is
@@ -219,6 +292,17 @@ fn shape_of<S: Numeric>(expr: &Expr, env: &Env<S>, line: usize) -> Result<Option
         Expr::AuditTrace(inner) | Expr::Shift { operand: inner, .. } => {
             shape_of(inner, env, line)?
         }
+        Expr::Grade { axis, operand, .. } => match shape_of(operand, env, line)? {
+            Some(inner) => {
+                if let Some(a) = axis {
+                    if *a >= inner.len() {
+                        return Err(err(line, format!("axis {a} is past the end of {inner:?}")));
+                    }
+                }
+                Some(inner)
+            }
+            None => return Err(err(line, "a grade needs an operand with a shape")),
+        },
         Expr::Scan { operand, .. }
         | Expr::Builtin { operand, .. }
         | Expr::Index { operand, .. }
@@ -519,6 +603,38 @@ fn eval_cell<S: Numeric>(
                 flat_of_line(&inner_shape, a, mapped),
                 Some(position),
             )
+        }
+
+        // The position, along the axis, of the cell that comes `position`th
+        // when this cell's line is put in order: every cell of the line,
+        // sorted stably by the grade's order.
+        Expr::Grade { down, axis, operand } => {
+            let inner_shape = shape_of(operand, env, line)?
+                .ok_or_else(|| err(line, "a grade needs an operand with a shape"))?;
+            let a = axis.unwrap_or_else(|| default_axis(&inner_shape));
+            let view = lifted(&inner_shape, lifts);
+            let mapped = map_index(&view, at_shape, index);
+            let (stride, extent) = axis_geometry(&inner_shape, Some(a))
+                .ok_or_else(|| err(line, format!("axis {a} is past the end of {inner_shape:?}")))?;
+            let position = (mapped / stride) % extent;
+            let start = flat_of_line(&inner_shape, a, mapped);
+            let mut cells = Vec::with_capacity(extent);
+            for step in 0..extent {
+                cells.push(eval_at(operand, env, tau, line, &inner_shape, start + step * stride)?);
+            }
+            let nan = |x: &S| !S::truth(&x.compare(x, Compare::Eq));
+            let mut order: Vec<usize> = (0..extent).collect();
+            order.sort_by(|&i, &j| {
+                let (x, y) = (&cells[i], &cells[j]);
+                grade_order(
+                    *down,
+                    nan(x),
+                    nan(y),
+                    S::truth(&x.compare(y, Compare::Lt)),
+                    S::truth(&x.compare(y, Compare::Gt)),
+                )
+            });
+            Ok(S::constant(order[position] as f64))
         }
 
         Expr::BinaryOp { op, lhs, rhs } => {

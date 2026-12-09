@@ -4403,7 +4403,12 @@ fn test_the_jax_module_gives_the_interpreters_cells() {
     // differ in the last place, which a cancelled cell magnifies against
     // itself (the mixed case: one ulp of 1.0 on a cell near 0.003).
     let small: Vec<f64> = (0..48).map(|i| (i % 3) as f64).collect();
-    let cases: [(&str, &str, Spaces, Option<usize>, u64); 12] = [
+    let cases: [(&str, &str, Spaces, Option<usize>, u64); 14] = [
+        // A grade over ties (a floor) and NaNs (a root of a negative), both
+        // ways and along both axes: positions, so exact.
+        ("grade", "{\n    INPUT:◯ □ 6 8\n    (sqrt (⌊ INPUT)) → R\n    ((⍋1R) + (10.0 × (⍒0R))) → =\n}", vec![("INPUT", vec![6, 8], grid.clone())], None, 0),
+        // A walk as a scan: a carried row and a kept history.
+        ("walk", "{\n    INPUT:◯ □ 6 8\n    (◇+0 INPUT) → C\n    ⍀0 INPUT → X {\n        ((C × 0.5) + (X × X)) → C\n        (C - X) → K\n    }\n    (K + (□0 C)) → =\n}", vec![("INPUT", vec![6, 8], grid.clone())], None, 0),
         // `ind` of a comparison is its truth, also where the left side is 0.
         ("truth", "{\n    INPUT:◯ □ 6 8\n    ((ind (INPUT < 1.0)) + (ind (INPUT <= 0.0)) + (ind (INPUT == 0.0)) + (ind (INPUT >= 0.0)) + (ind (INPUT > 1.0))) → =\n}", vec![("INPUT", vec![6, 8], small.clone())], None, 0),
         ("stencil", "{\n    INPUT:◯ □ 6 8\n    ((▷0INPUT + ▽0INPUT + ▷1INPUT + ▽1INPUT) / 4.0) → M\n    (((M - INPUT) ^ 2) + (M > 0.25) + ((⍳1 INPUT) ⌈ (3.0 | (⍳0 INPUT))) + (⌊((?INPUT) × 4.0)) + (abs M) + (ind (M < INPUT))) → =\n}", vec![("INPUT", vec![6, 8], grid.clone())], None, 0),
@@ -6315,6 +6320,279 @@ fn test_a_shift_reads_a_space_larger_than_the_grid() {
     let mut output = vec![0.0; 5];
     unsafe { func(input.as_ptr(), output.as_mut_ptr(), 5) };
     assert_eq!(output, expected);
+}
+
+
+/// The order a grade gives: stable, -0 equal to +0, a NaN after every
+/// number whichever way the grade runs.
+#[test]
+fn test_a_grade_orders_stably_with_nan_last() {
+    let source = r#"{
+        INPUT:◯ □ 7
+        ((⍋INPUT) + (10.0 × (⍒INPUT))) → =
+    }"#;
+    let input = vec![3.0, 1.0, f64::NAN, 1.0, -0.0, 0.0, 2.0];
+    // ⍋: -0 0 (in order) 1 1 (in order) 2 3 NaN  → 4 5 1 3 6 0 2
+    // ⍒: 3 2 1 1 0 -0 NaN                        → 0 6 1 3 4 5 2
+    let up = [4.0, 5.0, 1.0, 3.0, 6.0, 0.0, 2.0];
+    let down = [0.0, 6.0, 1.0, 3.0, 4.0, 5.0, 2.0];
+    let expected: Vec<f64> = up.iter().zip(&down).map(|(u, d)| u + 10.0 * d).collect();
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![7], input.clone()));
+    assert_eq!(interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells, expected);
+    assert_eq!(run_kernel("grade_order", source, &input), expected);
+    assert_eq!(run_at("grade_order_f32", source, &input, Precision::F32), expected);
+}
+
+/// The K largest, as BPU's topk keeps them: grade falling, read in that
+/// order, take K. Held to a sort in Rust, and along the last axis of a grid
+/// a line at a time.
+#[test]
+fn test_the_k_largest_are_a_grade_a_read_and_a_take() {
+    let source = r#"{
+        INPUT:◯ □ 1000
+        ((⍒INPUT) ⌷ INPUT) → SORTED
+        (32 ↑ SORTED) → =
+    }"#;
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let input: Vec<f64> = (0..1000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Coarse values, so there are ties.
+            ((state >> 11) % 400) as f64 / 4.0
+        })
+        .collect();
+    let mut sorted = input.clone();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let out = run_kernel("topk", source, &input);
+    assert_eq!(&out[..32], &sorted[..32]);
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![1000], input.clone()));
+    assert_eq!(interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells, sorted[..32].to_vec());
+
+    // A long line goes through the runtime's radix sort, a short one
+    // through its merge sort: both are held to the interpreter's order
+    // over ties, NaNs and both zeros, rising and falling, at f64 and f32.
+    let source = r#"{
+        INPUT:◯ □ 1000
+        ((⍋INPUT) + (1000.0 × (⍒INPUT))) → =
+    }"#;
+    let mut long = input.clone();
+    for (k, v) in long.iter_mut().enumerate() {
+        match k % 37 {
+            0 => *v = f64::NAN,
+            1 => *v = -0.0,
+            2 => *v = 0.0,
+            3 => *v = -*v,
+            4 => *v = f64::NEG_INFINITY,
+            _ => {}
+        }
+    }
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![1000], long.clone()));
+    let meant = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert_eq!(run_kernel("grade_long", source, &long), meant);
+    let narrow: Vec<f64> = long.iter().map(|v| *v as f32 as f64).collect();
+    let mut env32: Env<f32> = Env::new();
+    env32.insert("INPUT".to_string(), Grid::from(vec![1000], narrow.iter().map(|v| *v as f32).collect()));
+    let meant32: Vec<f64> = interpret(&block, &env32, 0.0).unwrap()["OUTPUT"].cells.iter().map(|v| *v as f64).collect();
+    assert_eq!(run_at("grade_long_f32", source, &narrow, Precision::F32), meant32);
+
+    // Each row of a grid graded along its own axis.
+    let source = r#"{
+        INPUT:◯ □ 4 50
+        (⍒1INPUT) → G
+        ((G + (50.0 × (⍳0 INPUT))) ⌷ INPUT) → =
+    }"#;
+    let grid: Vec<f64> = input[..200].to_vec();
+    let out = run_kernel("topk_rows", source, &grid);
+    for r in 0..4 {
+        let mut row = grid[r * 50..(r + 1) * 50].to_vec();
+        row.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        assert_eq!(&out[r * 50..(r + 1) * 50], &row[..], "row {r}");
+    }
+}
+
+/// BPU's tsdetect `advance` — an EWMA baseline that learns only from what
+/// it calls normal, two capped one-sided sums, an alarm with hysteresis —
+/// written as a walk (examples/cusum.rho), against the same in Rust, item
+/// by item, and against the interpreter.
+#[test]
+fn test_a_walk_carries_the_state_of_a_change_detector() {
+    let source = std::fs::read_to_string("examples/cusum.rho").unwrap();
+    let n = 4096;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let xs: Vec<f64> = (0..n)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let noise = ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 2.0;
+            noise + if (2000..2300).contains(&i) { 6.0 } else { 0.0 }
+        })
+        .collect();
+
+    // The detector, as tsdetect has it.
+    let (mut mean, mut var, mut up, mut down, mut seen, mut alarm) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64, false);
+    let mut flags = Vec::new();
+    for &x in &xs {
+        if seen == 0 {
+            mean = x;
+            seen = 1;
+        } else {
+            let alpha = 1.0 / ((seen.min(255)) as f64 + 1.0);
+            let d = x - mean;
+            let sigma = var.sqrt();
+            let slack = 0.5 * sigma;
+            up = (up + d - slack).max(0.0).min(16.0 * sigma);
+            down = (down - d - slack).max(0.0).min(16.0 * sigma);
+            alarm = if alarm {
+                !(up < sigma && down < sigma)
+            } else {
+                seen >= 256 && (up > 8.0 * sigma || down > 8.0 * sigma)
+            };
+            if !alarm {
+                mean += alpha * d;
+                var = (1.0 - alpha) * (var + alpha * d * d);
+            }
+            seen += 1;
+        }
+        flags.push(if alarm { 1.0 } else { 0.0 });
+    }
+    assert!(flags.contains(&1.0), "the shift should raise the alarm");
+
+    let zero = vec![0.0];
+    let supplied = [
+        ("XS", xs.clone()),
+        ("MEAN0", zero.clone()),
+        ("VAR0", zero.clone()),
+        ("UP0", zero.clone()),
+        ("DOWN0", zero.clone()),
+        ("SEEN0", zero.clone()),
+        ("ALARM0", zero.clone()),
+        ("OUTPUT", vec![0.0; n]),
+        ("MEAN", zero.clone()),
+        ("VAR", zero.clone()),
+        ("SEEN", zero.clone()),
+    ];
+    let out = run_spaces("cusum", &source, &supplied);
+    assert_eq!(out["OUTPUT"], flags);
+    assert_eq!(out["MEAN"], vec![mean]);
+    assert_eq!(out["VAR"], vec![var]);
+    assert_eq!(out["SEEN"], vec![seen as f64]);
+
+    let block = parse_rho_program(&source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("XS".to_string(), Grid::from(vec![n, 1], xs));
+    for q in ["MEAN0", "VAR0", "UP0", "DOWN0", "SEEN0", "ALARM0"] {
+        env.insert(q.to_string(), Grid::from(vec![1], zero.clone()));
+    }
+    let interpreted = interpret(&block, &env, 0.0).unwrap();
+    assert_eq!(interpreted["OUTPUT"].cells, flags);
+    assert_eq!(interpreted["MEAN"].cells, vec![mean]);
+}
+
+/// A walk along the inner axis of a grid: each item is a column, a carried
+/// column, and a kept history the grid's shape again; the kernel and the
+/// interpreter agree, through the table entrypoint and the bounded one.
+#[test]
+fn test_a_walk_along_an_inner_axis_keeps_its_history_in_place() {
+    let source = r#"{
+        INPUT:◯ □ 3 5
+        (◇<1 INPUT) → C
+        ⍀1 INPUT → X {
+            ((▷C) + (X × 0.5)) → C
+            ((⍋C) + X) → K
+            (◇+ K) → S
+        }
+        ((K × 2.0) + (□1 C)) → T
+        (T + (□1 (◇+ S))) → =
+    }"#;
+    let input: Vec<f64> = (0..15).map(|i| ((i * 7) % 11) as f64 - 4.0).collect();
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![3, 5], input.clone()));
+    let interpreted = interpret(&block, &env, 0.0).unwrap();
+    assert_eq!(interpreted["K"].shape, vec![3, 5]);
+    // A one-cell value of each column, kept along axis 1.
+    assert_eq!(interpreted["S"].shape, vec![1, 5]);
+    let expected = interpreted["OUTPUT"].cells.clone();
+    assert_eq!(run_kernel("walk_inner", source, &input), expected);
+    assert_eq!(run_at("walk_inner_f32", source, &input, Precision::F32).len(), expected.len());
+
+    let mut codegen = LlvmCodeGen::new("walk_inner_bounded");
+    let ir = codegen.generate_llvm_ir(&block).unwrap();
+    let so_path = "target/walk_inner_bounded.so";
+    assert!(codegen.compile_to_so(&ir, so_path).is_ok());
+    let lib = rho_lang::dl::Library::open(std::path::Path::new(so_path)).unwrap();
+    let func: unsafe extern "C" fn(*const f64, *mut f64, i64) =
+        unsafe { lib.get("rho_kernel_exec_bounded").unwrap() };
+    let mut output = vec![0.0; 15];
+    unsafe { func(input.as_ptr(), output.as_mut_ptr(), 15) };
+    assert_eq!(output, expected);
+}
+
+/// What a walk refuses, each with its line.
+#[test]
+fn test_a_walk_refuses_what_it_cannot_mean() {
+    let cases: [(&str, &str, usize); 9] = [
+        ("{\n    INPUT:◯ □ 4\n    INPUT → XS\n    ⍀ XS → X {\n        (X + XS) → XS\n    }\n    XS → =\n}", "the space it walks", 5),
+        ("{\n    INPUT:◯ □ 4\n    ⍀ INPUT → X {\n        ⍀ INPUT → Y {\n        (Y + X) → Z\n    }\n    INPUT → =\n}", "not inside a function or another walk", 4),
+        ("{\n    INPUT:◯ □ 4\n    ⍀ INPUT → X {\n        (X + 1.0) → =\n    }\n}", "does not end the program", 4),
+        ("{\n    INPUT:◯ □ 4\n    ⍀ INPUT → INPUT {\n        (INPUT + 1.0) → Y\n    }\n    Y → =\n}", "a name of its own", 3),
+        ("{\n    INPUT:◯ □ 4\n    ⍀ INPUT → X {\n        (D + X) → D\n    }\n    D → =\n}", "read before this item writes it", 4),
+        ("{\n    INPUT:◯ □ 4\n    INPUT → S\n    ⍀ INPUT → X {\n        (◇+ (X + S)) → S\n    }\n    S → =\n}", "S", 5),
+        ("{\n    INPUT:◯ □ 4\n    ⍀3 INPUT → X {\n        (X + 1.0) → Y\n    }\n    INPUT → =\n}", "no axis", 3),
+        ("{\n    INPUT:◯ □ 4\n    ⍀ NOPE → X {\n        (X + 1.0) → Y\n    }\n    INPUT → =\n}", "NOPE", 3),
+        ("{\n    INPUT:◯ □ 4\n    ⍀ INPUT → X {\n        (X + 1.0) ⇒ X\n    }\n    INPUT → =\n}", "`⇒` inside a walk", 4),
+    ];
+    for (source, says, line) in cases {
+        let err = parse_rho_program(source).expect_err(source);
+        let text = format!("{err}");
+        assert!(text.contains(says), "{source}\n{text}");
+        assert_eq!(err.line(), Some(line), "{source}\n{text}");
+    }
+
+    // The kernel grades a space; the interpreter would grade anything, so
+    // the refusal is the compiler's, with the line.
+    let source = "{\n    INPUT:◯ □ 4\n    (⍋(INPUT + 1.0)) → =\n}";
+    let block = parse_rho_program(source).unwrap();
+    let err = LlvmCodeGen::new("grade_computed").generate_llvm_ir(&block).expect_err("refused");
+    assert!(format!("{err}").contains("grades a declared space"), "{err}");
+}
+
+/// A grade inside a `⇒`, on the pool: the loop swaps its two grids each
+/// round through the table of pointers, and the grade read the grid from
+/// before the first round until it read the table. Found by difftest
+/// (seed 99, round 94).
+#[test]
+fn test_a_grade_inside_a_loop_reads_the_current_grid() {
+    let source = r#"{
+        INPUT:◯ □ 8
+        INPUT → X
+        ((⍒X) + (X × 0.5)) ⇒ X
+        X → =
+    }"#;
+    let input = vec![1.8, -9.2, -0.07, -0.78, 0.75, 3.7, 1.96, 9.5];
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![8], input.clone()));
+    let options = Options { tau: 0.0, max_sweeps: 6 };
+    let meant = interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.clone();
+    for threads in [1, 3] {
+        let mut codegen = LlvmCodeGen::new("grade_loop").with_max_sweeps(6).with_threads(threads).with_grain(1);
+        let ir = codegen.generate_llvm_ir(&block).unwrap();
+        let so_path = format!("target/grade_loop_{threads}.so");
+        assert!(codegen.compile_to_so(&ir, &so_path).is_ok());
+        let (out, sweeps, _) = run_iterating(&so_path, &input, 8);
+        assert_eq!(sweeps, 6);
+        assert_eq!(out, meant, "{threads} threads");
+    }
 }
 
 /// Two faults of the circuit that 1.3 had and difftest found once its

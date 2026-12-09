@@ -296,6 +296,7 @@ fn sources(expr: &Expr, shapes: &BTreeMap<String, Vec<usize>>, line: usize) -> R
             // A fold or scan was made a stage of its own before this walk;
             // only its name is left in the expression.
             Expr::Reduce { .. } | Expr::Scan { .. } => return Err(unsupported("a fold inside a fold's own line", line)),
+            Expr::Grade { .. } => return Err(unsupported("a grade (`⍋` `⍒`), which sorts", line)),
             // A lift reads its space at a mapped place; the place is the
             // stage's business (see `usage`), the space is a source.
             Expr::Lift { operand, .. } => walk(operand, shapes, line, out, reach)?,
@@ -934,6 +935,7 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
         let line = block.line_of(index);
         match stmt {
             Statement::SpaceDef(_) | Statement::Constraint(_) | Statement::AuditTrace(_) | Statement::ExtBind(_) => {}
+            Statement::Walk { .. } => return Err(unsupported("a walk (`⍀`), which carries a value from item to item", line)),
             Statement::Iterate { prelude, src, target } => {
                 let cap = cap.ok_or_else(|| HarmonyDisruption::LoweringErr {
                     detail: "this program iterates (⇒); say how many sweeps it may take with --max-iter".to_string(),
@@ -1541,6 +1543,7 @@ fn hoist_folds(
             }
         }
         Expr::Number(_) | Expr::Var(_) | Expr::Call { .. } => expr.clone(),
+        Expr::Grade { .. } => return Err(unsupported("a grade (`⍋` `⍒`), which sorts", line)),
         Expr::AuditTrace(inner) => Expr::AuditTrace(sub(inner, shapes, streams, stages, made, replays)?),
         Expr::Builtin { op, operand } => Expr::Builtin { op: *op, operand: sub(operand, shapes, streams, stages, made, replays)? },
         Expr::Shift { dir, axis, operand } => Expr::Shift { dir: *dir, axis: *axis, operand: sub(operand, shapes, streams, stages, made, replays)? },
@@ -1961,7 +1964,8 @@ fn all_spaces(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Reshape { operand: inner, .. }
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
-        | Expr::Drop { operand: inner, .. } => all_spaces(inner, out),
+        | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. } => all_spaces(inner, out),
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             all_spaces(lhs, out);
             all_spaces(rhs, out);
@@ -2449,8 +2453,6 @@ const REAL_FUNCTIONS: &str = r#"
     /*verilator no_inline_task*/
     return $bitstoreal(bits);
   endfunction
-  // NaN read from the bits: an all-ones exponent with a fraction. `x != x`
-  // says the same in IEEE arithmetic, but Verilator 5.02x folds it to false.
   // NaN read from the bits: an all-ones exponent with a fraction. `x != x`
   // says the same in IEEE arithmetic, but Verilator 5.02x folds it to false.
   function automatic logic rho_is_nan(input real x);

@@ -328,7 +328,8 @@ fn known_names(source: &str) -> Vec<String> {
         }
         for arrow in ["→", "⇒", "->", "=>"] {
             if let Some(p) = t.rfind(arrow) {
-                let target = t[p + arrow.len()..].trim();
+                // A walk's header names its item before the brace.
+                let target = t[p + arrow.len()..].trim().trim_end_matches('{').trim();
                 if !target.is_empty() && target.chars().all(is_ident_char) {
                     names.push(target.to_string());
                 }

@@ -298,6 +298,19 @@ pub enum Expr {
         axis: Option<usize>,
         operand: Box<Expr>,
     },
+    /// `⍋X` and `⍒X` — APL's grade: along one axis, the positions that
+    /// would put each line in order, rising (`⍋`) or falling (`⍒`). The
+    /// result has X's shape; a cell is a position along the axis, counted
+    /// from zero. The order is stable: equal cells keep the order they had,
+    /// and -0 equals +0. A NaN is never in order: it comes after every
+    /// number, in either direction, so the first positions of `⍒X` are its
+    /// largest numbers. `(⍒X) ⌷ X` sorts a line falling and `K ↑ ((⍒X) ⌷ X)`
+    /// keeps its K largest. X is a space, as a shift's operand is.
+    Grade {
+        down: bool,
+        axis: Option<usize>,
+        operand: Box<Expr>,
+    },
     AuditTrace(Box<Expr>), // $
     /// `smooth X`, `blend A (B + C)` — a call to a function the program
     /// defined above. Exists only between parsing and expansion: every call
@@ -386,6 +399,34 @@ pub enum Statement {
     },
     Constraint(Expr), // ! (Expr)
     AuditTrace(Expr), // $ Expr
+    /// `⍀0 XS → X { flows }`: walk XS along an axis, one item at a time,
+    /// running the body's flows top to bottom for each — the one place in
+    /// the language where a value is carried from one cell to the next by
+    /// any computation, not only `+ × ⌈ ⌊` (`◈`). X is the item: XS's cells
+    /// at one position along the axis.
+    ///
+    /// A space the body writes that existed before the walk is carried: each
+    /// item reads what the item before left in it, and after the walk it
+    /// holds what the last item left. A space the body writes first is the
+    /// item's own: inside the body it is this item's value, and when the
+    /// program reads it after the walk it holds every item's value there,
+    /// stacked along the walked axis ([`walk_history_shape`]); read nowhere
+    /// after, it ends with the walk.
+    Walk {
+        source: String,
+        axis: Option<usize>,
+        /// The item's name inside the body.
+        item: String,
+        /// Flows, in order; the item's own spaces renamed to their names
+        /// inside the body (`D` becomes `D⍀`).
+        body: Vec<Statement>,
+        /// Source line of each body statement.
+        lines: Vec<usize>,
+        /// Each of the item's own spaces the walk keeps, because the program
+        /// reads it after the walk: its name inside the body, and the name
+        /// its history goes by after the walk.
+        kept: Vec<(String, String)>,
+    },
 }
 
 /// Topos (Computational Universe Block) { ... }
@@ -459,6 +500,7 @@ pub fn expr_shape(
             shape_with_unit_axis(&inner, *axis)
         }
         Expr::Scan { operand, .. }
+        | Expr::Grade { operand, .. }
         | Expr::Builtin { operand, .. }
         | Expr::Index { operand, .. }
         | Expr::Rotate { operand, .. }
@@ -706,4 +748,200 @@ pub fn axis_geometry(shape: &[usize], axis: Option<usize>) -> Option<(usize, usi
         return None;
     }
     Some((shape[a + 1..].iter().product::<usize>().max(1), shape[a]))
+}
+
+/// The suffix that names an item's own space inside a walk's body: `D`
+/// inside is `D⍀`, and `D` after the walk is its history. A glyph, so no
+/// name a program writes can meet it.
+pub const WALK_STEP: char = '⍀';
+
+/// The name an item's own space goes by inside the walk's body.
+pub fn walk_step_name(name: &str) -> String {
+    format!("{name}{WALK_STEP}")
+}
+
+/// Where a walk goes: the axis it walks along, and how many items there are.
+/// None when the axis is out of range.
+pub fn walk_axis(source_shape: &[usize], axis: Option<usize>) -> Option<(usize, usize)> {
+    let a = axis.unwrap_or_else(|| default_axis(source_shape));
+    (a < source_shape.len()).then(|| (a, source_shape[a]))
+}
+
+/// The shape of one item of a walk: the source with the walked axis taken
+/// out, as a fold leaves it.
+pub fn walk_item_shape(source_shape: &[usize], axis: usize) -> Vec<usize> {
+    shape_without_axis(source_shape, axis)
+}
+
+/// The shape of a walked space's history: its shape with an axis as long as
+/// the walk put back where the walk's axis was. An item of a rank-1 source
+/// is one cell, and the history of a one-cell value is then the source's
+/// shape. None when the value's rank is too small to take the axis there.
+pub fn walk_history_shape(source_shape: &[usize], axis: usize, value_shape: &[usize]) -> Option<Vec<usize>> {
+    let n = source_shape[axis];
+    if source_shape.len() == 1 && value_shape.iter().product::<usize>() == 1 {
+        return Some(vec![n]);
+    }
+    if axis > value_shape.len() {
+        return None;
+    }
+    let mut out = value_shape.to_vec();
+    out.insert(axis, n);
+    Some(out)
+}
+
+/// Where item `i`'s cell `cell` of a value of `value_shape` lands in its
+/// history: the value's cells before the walked axis are blocks, each block
+/// holding every item's run of the cells after it.
+pub fn walk_history_cell(value_shape: &[usize], axis: usize, items: usize, i: usize, cell: usize) -> usize {
+    let a = axis.min(value_shape.len());
+    let inner = value_shape[a..].iter().product::<usize>().max(1);
+    let block = cell / inner;
+    block * items * inner + i * inner + cell % inner
+}
+
+/// Where cell `cell` of item `i` is read in the walked source.
+pub fn walk_item_cell(source_shape: &[usize], axis: usize, i: usize, cell: usize) -> usize {
+    let inner = source_shape[axis + 1..].iter().product::<usize>().max(1);
+    let n = source_shape[axis];
+    let block = cell / inner;
+    block * n * inner + i * inner + cell % inner
+}
+
+/// Every space name an expression reads, in the order met.
+pub fn expr_reads(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Var(name) => out.push(name.clone()),
+        Expr::Number(_) => {}
+        Expr::Shift { operand, .. }
+        | Expr::Builtin { operand, .. }
+        | Expr::Rotate { operand, .. }
+        | Expr::Reverse { operand, .. }
+        | Expr::Reshape { operand, .. }
+        | Expr::Transpose { operand, .. }
+        | Expr::Take { operand, .. }
+        | Expr::Drop { operand, .. }
+        | Expr::Index { operand, .. }
+        | Expr::Lift { operand, .. }
+        | Expr::Scan { operand, .. }
+        | Expr::Reduce { operand, .. }
+        | Expr::Grade { operand, .. }
+        | Expr::AuditTrace(operand) => expr_reads(operand, out),
+        Expr::Gather { index, operand } => {
+            expr_reads(index, out);
+            expr_reads(operand, out);
+        }
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            expr_reads(lhs, out);
+            expr_reads(rhs, out);
+        }
+        Expr::Call { args, .. } => args.iter().for_each(|a| expr_reads(a, out)),
+    }
+}
+
+/// The expression with every name in `renamed` read under its new name.
+pub fn rename_reads(expr: &Expr, renamed: &std::collections::BTreeMap<String, String>) -> Expr {
+    let again = |e: &Expr| Box::new(rename_reads(e, renamed));
+    match expr {
+        Expr::Var(name) => Expr::Var(renamed.get(name).cloned().unwrap_or_else(|| name.clone())),
+        Expr::Number(v) => Expr::Number(*v),
+        Expr::Shift { dir, axis, operand } => Expr::Shift { dir: *dir, axis: *axis, operand: again(operand) },
+        Expr::BinaryOp { op, lhs, rhs } => Expr::BinaryOp { op: op.clone(), lhs: again(lhs), rhs: again(rhs) },
+        Expr::Builtin { op, operand } => Expr::Builtin { op: *op, operand: again(operand) },
+        Expr::Rotate { by, axis, operand } => Expr::Rotate { by: *by, axis: *axis, operand: again(operand) },
+        Expr::Reverse { axis, operand } => Expr::Reverse { axis: *axis, operand: again(operand) },
+        Expr::Gather { index, operand } => Expr::Gather { index: again(index), operand: again(operand) },
+        Expr::Reshape { shape, operand } => Expr::Reshape { shape: shape.clone(), operand: again(operand) },
+        Expr::Transpose { axes, operand } => Expr::Transpose { axes: axes.clone(), operand: again(operand) },
+        Expr::Take { count, axis, operand } => Expr::Take { count: *count, axis: *axis, operand: again(operand) },
+        Expr::Drop { count, axis, operand } => Expr::Drop { count: *count, axis: *axis, operand: again(operand) },
+        Expr::Index { axis, operand } => Expr::Index { axis: *axis, operand: again(operand) },
+        Expr::Lift { axis, operand } => Expr::Lift { axis: *axis, operand: again(operand) },
+        Expr::Scan { op, axis, operand } => Expr::Scan { op: *op, axis: *axis, operand: again(operand) },
+        Expr::Reduce { op, axis, operand } => Expr::Reduce { op: *op, axis: *axis, operand: again(operand) },
+        Expr::Grade { down, axis, operand } => Expr::Grade { down: *down, axis: *axis, operand: again(operand) },
+        Expr::AuditTrace(inner) => Expr::AuditTrace(again(inner)),
+        Expr::Call { name, args } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| rename_reads(a, renamed)).collect(),
+        },
+    }
+}
+
+/// The order a grade puts two cells in: numbers by value, -0 equal to +0,
+/// a NaN after every number whichever way the grade runs, two NaNs equal.
+/// `nan_a`/`nan_b` say which are NaN and `less`/`greater` how a compares
+/// with b when neither is. The interpreter, the compiler's runtime and the
+/// JAX module all order by this rule, so a stable sort gives each the same
+/// positions.
+pub fn grade_order(down: bool, nan_a: bool, nan_b: bool, less: bool, greater: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (nan_a, nan_b) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => {
+            let (before, after) = if down { (greater, less) } else { (less, greater) };
+            if before {
+                Ordering::Less
+            } else if after {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
+/// The shapes a walk gives the spaces it writes, in the order it writes
+/// them: the item inside the body, each body flow's target as the flow
+/// produces it, then each kept space's history. `shapes` holds every space
+/// known before the walk. An error names what does not fit.
+pub fn walk_shapes(
+    source: &str,
+    axis: Option<usize>,
+    item: &str,
+    body: &[Statement],
+    kept: &[(String, String)],
+    shapes: &std::collections::BTreeMap<String, Vec<usize>>,
+) -> std::result::Result<Vec<(String, Vec<usize>)>, String> {
+    let source_shape = shapes
+        .get(source)
+        .ok_or_else(|| format!("`{source}` has no shape to walk"))?;
+    let (a, _) = walk_axis(source_shape, axis)
+        .ok_or_else(|| format!("{source_shape:?} has no axis {}", axis.unwrap_or(0)))?;
+    let mut local = shapes.clone();
+    let mut out = Vec::new();
+    let item_shape = walk_item_shape(source_shape, a);
+    local.insert(item.to_string(), item_shape.clone());
+    out.push((item.to_string(), item_shape));
+    for flow in body {
+        if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+            let Some(shape) = expr_shape(src, &local) else {
+                return Err(format!("the flow into `{t}` has no shape"));
+            };
+            if let Some(held) = local.get(t) {
+                if *held != shape {
+                    return Err(format!(
+                        "`{t}` is {held:?} and the walk writes {shape:?} into it: a carried space keeps its shape"
+                    ));
+                }
+            } else {
+                local.insert(t.clone(), shape.clone());
+                out.push((t.clone(), shape));
+            }
+        }
+    }
+    for (step, history) in kept {
+        let value = local
+            .get(step)
+            .ok_or_else(|| format!("`{history}` is never written in the walk"))?;
+        let shape = walk_history_shape(source_shape, a, value).ok_or_else(|| {
+            format!(
+                "`{history}` is {value:?}, too few axes to keep each item along axis {a}"
+            )
+        })?;
+        out.push((history.clone(), shape));
+    }
+    Ok(out)
 }

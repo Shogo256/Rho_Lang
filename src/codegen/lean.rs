@@ -123,6 +123,7 @@ impl Emitter<'_> {
             Expr::Transpose { .. } => return Err("`⍉`".to_string()),
             Expr::Take { .. } | Expr::Drop { .. } => return Err("`↑` or `↓`".to_string()),
             Expr::Index { .. } => return Err("`⍳`".to_string()),
+            Expr::Grade { .. } => return Err("a grade".to_string()),
             // Cell for cell, a lifted space is read at the cell the reader
             // maps to it: over one cell's values, the value itself.
             Expr::Lift { operand, .. } => self.expr(operand)?,

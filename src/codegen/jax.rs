@@ -205,6 +205,12 @@ impl Emitter {
             Expr::Gather { index, operand } => {
                 format!("_gather({}, {})", self.lower(index, line, shapes)?, self.lower(operand, line, shapes)?)
             }
+            Expr::Grade { down, axis, operand } => {
+                let shape = self.shape_of(operand, line, shapes)?;
+                let a = axis.unwrap_or_else(|| default_axis(&shape));
+                let d = if *down { "True" } else { "False" };
+                format!("_grade({}, {a}, {d})", self.lower(operand, line, shapes)?)
+            }
             Expr::Call { name, .. } => return Err(unsupported(&format!("the call to `{name}`, which was not expanded"), line)),
         })
     }
@@ -286,6 +292,79 @@ pub fn emit(block: &ToposBlock, tau: f64, cap: Option<usize>, precision: Precisi
                 }
                 if matches!(target, FlowTarget::Equilibrium) {
                     break;
+                }
+            }
+            // A walk is a scan: what the body writes that was there before
+            // is the carry, and each item's own spaces are what the scan
+            // stacks, moved to the walked axis afterwards.
+            Statement::Walk { source, axis, item, body, lines, kept } => {
+                loops += 1;
+                let source_shape = shapes
+                    .get(source)
+                    .cloned()
+                    .ok_or_else(|| unsupported("a walk over a space with no shape", line))?;
+                let (a, _) = walk_axis(&source_shape, *axis)
+                    .ok_or_else(|| unsupported("a walk along an axis its space has not got", line))?;
+                let made = walk_shapes(source, *axis, item, body, kept, &shapes)
+                    .map_err(|detail| HarmonyDisruption::LoweringErr { detail, line })?;
+                let before = shapes.clone();
+                let mut carried: Vec<String> = Vec::new();
+                for flow in body {
+                    if let Statement::Flow { target: FlowTarget::Var(t), .. } = flow {
+                        if before.contains_key(t) && !carried.contains(t) {
+                            carried.push(t.clone());
+                        }
+                    }
+                }
+                let carry: Vec<String> = carried.iter().map(|n| py_name(n)).collect();
+                let tuple = |names: &[String]| {
+                    if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) }
+                };
+                let item_shape = walk_item_shape(&source_shape, a);
+                let _ = writeln!(py, "    def _walk{loops}(_carry, _item):");
+                let _ = writeln!(py, "        {} = _carry", tuple(&carry));
+                let _ = writeln!(py, "        {} = _item.reshape({})", py_name(item), py_tuple(&item_shape));
+                let mut local = shapes.clone();
+                local.insert(item.clone(), item_shape);
+                for (flow, body_line) in body.iter().zip(lines) {
+                    if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+                        let value = emitter.lower(src, *body_line, &local)?;
+                        let _ = writeln!(py, "        {} = {value}", py_name(t));
+                        if let Some(shape) = expr_shape(src, &local) {
+                            local.entry(t.clone()).or_insert(shape);
+                        }
+                    }
+                }
+                let steps: Vec<String> = kept.iter().map(|(step, _)| py_name(step)).collect();
+                let _ = writeln!(py, "        return {}, {}", tuple(&carry), tuple(&steps));
+                let _ = writeln!(
+                    py,
+                    "    _carry{loops}, _kept{loops} = lax.scan(_walk{loops}, {}, jnp.moveaxis({}, {a}, 0))",
+                    tuple(&carry),
+                    py_name(source)
+                );
+                if !carry.is_empty() {
+                    let _ = writeln!(py, "    {} = _carry{loops}", tuple(&carry));
+                }
+                for (name, shape) in made {
+                    shapes.insert(name, shape);
+                }
+                for (k, (_, history)) in kept.iter().enumerate() {
+                    let _ = writeln!(
+                        py,
+                        "    {} = jnp.moveaxis(_kept{loops}[{k}], 0, {}).reshape({})",
+                        py_name(history),
+                        a.min(shapes[history].len().saturating_sub(1)),
+                        py_tuple(&shapes[history])
+                    );
+                    if !written.contains(history) {
+                        written.push(history.clone());
+                    }
+                }
+                for n in &carried {
+                    if !written.contains(n) {
+                        written.push(n.clone());
+                    }
                 }
             }
             Statement::Iterate { prelude, src, target } => {
@@ -479,6 +558,15 @@ def _drop(x, axis, count):
     if count >= 0:
         return lax.slice_in_dim(x, count, n, axis=axis)
     return lax.slice_in_dim(x, 0, n + count, axis=axis)
+
+
+def _grade(x, axis, down):
+    """⍋ ⍒: along the axis, the positions that put each line in order,
+    stably; -0 equals +0 and a NaN comes after every number either way."""
+    nan = jnp.isnan(x)
+    key = jnp.where(nan, _c(0.0), -x if down else x)
+    order = jnp.lexsort((key, nan.astype(jnp.int8)), axis=axis)
+    return order.astype(DTYPE)
 
 
 def _gather(index, x):

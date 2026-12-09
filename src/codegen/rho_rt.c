@@ -333,3 +333,100 @@ void rho_rt_run(rho_part_fn fn, void *ctx, long n, long threads, long grain) {
 long rho_rt_parts(void) { return rt_parts; }
 
 #endif
+
+/* Grade: for every line of a space along one axis, the positions that put
+ * the line in order, written where the line's cells are. `outer` lines
+ * before the axis, `extent` along it, `inner` cells between two of its
+ * neighbours. The order is the one ast::grade_order names: numbers by
+ * value, -0 equal to +0, a NaN after every number whichever way, two NaNs
+ * equal. Every sort here is stable, so the positions are the ones every
+ * stable sort gives — the interpreter's.
+ *
+ * A short line is merge-sorted by comparing its cells. A long one is
+ * sorted by key: each cell becomes an unsigned integer whose order is the
+ * grade's (the sign bit flipped for a positive number, every bit for a
+ * negative one, -0 taken as +0, the order reversed for a falling grade, and
+ * every NaN the largest key of all), and the keys are radix-sorted a byte
+ * at a time from the lowest, which keeps equal keys in their order. */
+#define RHO_GRADE_RADIX_FROM 64
+#define RHO_GRADE(NAME, T, U, BITS)                                                \
+static int NAME##_before(T x, T y, int down) {                                     \
+    int nx = x != x, ny = y != y;                                                  \
+    if (nx) return 0;                                                              \
+    if (ny) return 1;                                                              \
+    return down ? (x > y) : (x < y);                                               \
+}                                                                                  \
+static U NAME##_key(T x, int down) {                                               \
+    if (x != x) return (U)~(U)0;                                                   \
+    if (x == 0) x = 0;                                                             \
+    U bits;                                                                        \
+    memcpy(&bits, &x, sizeof bits);                                                \
+    U top = (U)1 << (BITS - 1);                                                    \
+    U key = (bits & top) ? (U)~bits : (U)(bits ^ top);                             \
+    return down ? (U)~key : key;                                                   \
+}                                                                                  \
+void NAME(const T *src, T *dst, long outer, long extent, long inner, int down) {   \
+    if (extent <= 0) return;                                                       \
+    long *order = malloc(sizeof(long) * (size_t)extent * 2);                       \
+    T *line = malloc(sizeof(T) * (size_t)extent);                                  \
+    U *keys = extent >= RHO_GRADE_RADIX_FROM                                       \
+        ? malloc(sizeof(U) * (size_t)extent * 2) : 0;                              \
+    if (order == 0 || line == 0 || (extent >= RHO_GRADE_RADIX_FROM && keys == 0)) {\
+        fprintf(stderr, "rho: out of memory for a grade of %ld cells\n", extent);  \
+        abort();                                                                   \
+    }                                                                              \
+    long *spare = order + extent;                                                  \
+    for (long o = 0; o < outer; o++) {                                             \
+        for (long t = 0; t < inner; t++) {                                         \
+            long base = o * extent * inner + t;                                    \
+            for (long k = 0; k < extent; k++) {                                    \
+                line[k] = src[base + k * inner];                                   \
+                order[k] = k;                                                      \
+            }                                                                      \
+            long *from = order, *to = spare;                                       \
+            if (keys != 0) {                                                       \
+                U *kf = keys, *kt = keys + extent;                                 \
+                for (long k = 0; k < extent; k++) kf[k] = NAME##_key(line[k], down); \
+                for (int shift = 0; shift < BITS; shift += 8) {                    \
+                    long count[257] = {0};                                         \
+                    for (long k = 0; k < extent; k++)                              \
+                        count[((kf[k] >> shift) & 0xff) + 1]++;                    \
+                    if (count[((kf[0] >> shift) & 0xff) + 1] == extent) continue;  \
+                    for (int b = 0; b < 256; b++) count[b + 1] += count[b];        \
+                    for (long k = 0; k < extent; k++) {                            \
+                        long at = count[(kf[k] >> shift) & 0xff]++;                \
+                        kt[at] = kf[k];                                            \
+                        to[at] = from[k];                                          \
+                    }                                                              \
+                    U *ks = kf; kf = kt; kt = ks;                                  \
+                    long *swap = from; from = to; to = swap;                       \
+                }                                                                  \
+            } else {                                                               \
+                for (long width = 1; width < extent; width *= 2) {                 \
+                    for (long lo = 0; lo < extent; lo += 2 * width) {              \
+                        long mid = lo + width < extent ? lo + width : extent;      \
+                        long hi = lo + 2 * width < extent ? lo + 2 * width : extent; \
+                        long i = lo, j = mid, w = lo;                              \
+                        while (i < mid && j < hi) {                                \
+                            /* the right one first only when strictly before */  \
+                            if (NAME##_before(line[from[j]], line[from[i]], down)) \
+                                to[w++] = from[j++];                               \
+                            else                                                   \
+                                to[w++] = from[i++];                               \
+                        }                                                          \
+                        while (i < mid) to[w++] = from[i++];                       \
+                        while (j < hi) to[w++] = from[j++];                        \
+                    }                                                              \
+                    long *swap = from; from = to; to = swap;                       \
+                }                                                                  \
+            }                                                                      \
+            for (long k = 0; k < extent; k++)                                      \
+                dst[base + k * inner] = (T)from[k];                                \
+        }                                                                          \
+    }                                                                              \
+    free(order);                                                                   \
+    free(line);                                                                    \
+    free(keys);                                                                    \
+}
+RHO_GRADE(rho_rt_grade_f64, double, unsigned long long, 64)
+RHO_GRADE(rho_rt_grade_f32, float, unsigned int, 32)

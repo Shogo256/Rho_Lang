@@ -244,6 +244,16 @@ struct FoldGeometry<'a> {
 }
 
 /// Buffers visible to a kernel body: space name -> LLVM pointer symbol.
+/// A `⍀` statement's parts, borrowed for its emission.
+struct Walk<'a> {
+    source: &'a str,
+    axis: Option<usize>,
+    item: &'a str,
+    body: &'a [Statement],
+    lines: &'a [usize],
+    kept: &'a [(String, String)],
+}
+
 struct Buffers {
     map: BTreeMap<String, String>,
     /// Buffer holding each precomputed fold, keyed by the AST node that asked
@@ -348,6 +358,8 @@ pub struct LlvmCodeGen {
     recording: Cell<bool>,
     /// The `⇒` whose round is being emitted.
     in_loop: RefCell<Option<String>>,
+    /// For `--explain`: each walk's label and how many items it walks.
+    walk_items: RefCell<BTreeMap<String, usize>>,
 }
 
 /// What the compiler made of one flow, for `explain`.
@@ -406,6 +418,7 @@ impl LlvmCodeGen {
             notes: RefCell::new(Vec::new()),
             recording: Cell::new(false),
             in_loop: RefCell::new(None),
+            walk_items: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -572,7 +585,8 @@ impl LlvmCodeGen {
                 plan.push_str(&format!("; {} first", plural(note.folds, "fold pass", "fold passes")));
             }
             if let Some(l) = &note.round_of {
-                plan.push_str(&format!("; every round of ⇒ {l}"));
+                let each = if l.starts_with('⍀') { "every item of" } else { "every round of" };
+                plan.push_str(&format!("; {each} {l}"));
             }
             out.push_str(&format!(
                 "  {:>5}  {:>4}  {:<width$}  {:>7}  {plan}\n",
@@ -607,8 +621,17 @@ impl LlvmCodeGen {
             plural(once_folds, "fold pass", "fold passes")
         ));
         for (l, (sweeps, folds)) in &rounds {
+            if let Some(items) = self.walk_items.borrow().get(l) {
+                out.push_str(&format!(
+                    "  {l}: {} and {} an item, {}, one after another on the calling thread\n",
+                    plural(*sweeps, "sweep", "sweeps"),
+                    plural(*folds, "fold pass", "fold passes"),
+                    plural(*items, "item", "items"),
+                ));
+                continue;
+            }
             out.push_str(&format!(
-                "  ⇒ {l}: {} and {} a round, at most {} rounds\n",
+                "  {l}: {} and {} a round, at most {} rounds\n",
                 plural(*sweeps, "sweep", "sweeps"),
                 plural(*folds, "fold pass", "fold passes"),
                 self.max_sweeps.unwrap_or(0)
@@ -722,6 +745,8 @@ impl LlvmCodeGen {
         ir.push_str("declare ptr @rho_rt_scratch(ptr, i64)\n");
         ir.push_str("declare void @rho_rt_zeroize(i64)\n");
         ir.push_str("declare i64 @rho_rt_parts()\n");
+        ir.push_str("declare void @rho_rt_grade_f64(ptr, ptr, i64, i64, i64, i32)\n");
+        ir.push_str("declare void @rho_rt_grade_f32(ptr, ptr, i64, i64, i64, i32)\n");
         // The floating-point control the body computes under: the caller's
         // is saved and the default set before the body, and put back after.
         ir.push_str("declare i64 @rho_rt_fp_enter()\n");
@@ -991,6 +1016,43 @@ impl LlvmCodeGen {
                 _ => {}
             }
         }
+        // In program order, a walk's spaces once the flows before it have
+        // their shapes.
+        let mut flows = flows.into_iter().peekable();
+        for stmt in &block.statements {
+            let walk = match stmt {
+                Statement::Walk { source, axis, item, body, kept, .. } => Some((source, axis, item, body, kept)),
+                _ => None,
+            };
+            while let Some((src, name)) = flows.peek().copied() {
+                // A flow belongs before the walk when its statement does.
+                let before = match stmt {
+                    Statement::Flow { src: s, .. } => std::ptr::eq(s, src),
+                    Statement::Iterate { prelude, src: s, .. } => {
+                        std::ptr::eq(s, src)
+                            || prelude.iter().any(|p| matches!(p, Statement::Flow { src: q, .. } if std::ptr::eq(q, src)))
+                    }
+                    _ => false,
+                };
+                if !before {
+                    break;
+                }
+                flows.next();
+                if !shapes.contains_key(name) {
+                    let inferred = Self::expr_shape(src, &shapes)
+                        .or_else(|| Self::primary_shape(&shapes))
+                        .unwrap_or_else(|| vec![4]);
+                    shapes.insert(name.to_string(), inferred);
+                }
+            }
+            if let Some((source, axis, item, body, kept)) = walk {
+                if let Ok(made) = crate::ast::walk_shapes(source, *axis, item, body, kept, &shapes) {
+                    for (name, shape) in made {
+                        shapes.entry(name).or_insert(shape);
+                    }
+                }
+            }
+        }
         for (src, name) in flows {
             if !shapes.contains_key(name) {
                 let inferred = Self::expr_shape(src, &shapes)
@@ -1208,7 +1270,8 @@ impl LlvmCodeGen {
             | Expr::Builtin { operand: inner, .. }
             | Expr::Lift { operand: inner, .. }
             | Expr::Scan { operand: inner, .. }
-            | Expr::Reduce { operand: inner, .. } => self.turn_kind(inner),
+            | Expr::Reduce { operand: inner, .. }
+            | Expr::Grade { operand: inner, .. } => self.turn_kind(inner),
             Expr::BinaryOp { lhs, rhs, .. } => self.turn_kind(lhs).or_else(|| self.turn_kind(rhs)),
         }
     }
@@ -1242,7 +1305,8 @@ impl LlvmCodeGen {
             | Expr::Builtin { operand: inner, .. }
             | Expr::Lift { operand: inner, .. }
             | Expr::Scan { operand: inner, .. }
-            | Expr::Reduce { operand: inner, .. } => self.turns(inner),
+            | Expr::Reduce { operand: inner, .. }
+            | Expr::Grade { operand: inner, .. } => self.turns(inner),
             Expr::BinaryOp { lhs, rhs, .. } => self.turns(lhs) || self.turns(rhs),
         }
     }
@@ -1670,11 +1734,202 @@ impl LlvmCodeGen {
                     loop_id += 1;
                     pred = self.emit_iterate(prelude, src, target, ir, bufs, &pred, loop_id, counter)?;
                 }
+                Statement::Walk { source, axis, item, body, lines, kept } => {
+                    loop_id += 1;
+                    let walk = Walk { source, axis: *axis, item, body, lines, kept };
+                    pred = self.emit_walk(&walk, ir, bufs, &pred, loop_id, counter)?;
+                }
                 _ => {}
             }
         }
 
         Ok(())
+    }
+
+    /// `⍀ XS → X { body }`: a loop over the items, in order. Each round
+    /// copies the item in, runs the body's flows as sweeps of their own, one
+    /// after another, and copies each kept space into its history at the
+    /// item's place. The rounds depend on one another, so they run on the
+    /// calling thread, and the sweeps inside them, over an item's few cells,
+    /// do too. Every buffer the body needs is made before the loop, so the
+    /// stack does not grow with the items.
+    fn emit_walk(
+        &self,
+        walk: &Walk,
+        ir: &mut String,
+        bufs: &mut Buffers,
+        pred: &str,
+        loop_id: usize,
+        counter: &mut usize,
+    ) -> Result<String> {
+        let line = self.current_line.get();
+        let label = format!("wk{loop_id}");
+        let src_shape = self.shape_for(walk.source);
+        let (a, items) = crate::ast::walk_axis(&src_shape, walk.axis).ok_or_else(|| {
+            HarmonyDisruption::LoweringErr {
+                line,
+                detail: format!("{src_shape:?} has no axis {} to walk", walk.axis.unwrap_or(0)),
+            }
+        })?;
+        let src_ptr = self.lookup(bufs, walk.source)?;
+        let item_ptr = self.lookup(bufs, walk.item)?;
+        let inner = src_shape[a + 1..].iter().product::<usize>().max(1);
+        let item_cells = crate::ast::walk_item_shape(&src_shape, a).iter().product::<usize>().max(1);
+
+        let was_parallel = bufs.parallel;
+        bufs.parallel = false;
+        // The body's fold buffers are its own and never shared with the
+        // pool; a part outlined after the walk must not be handed them.
+        let folds_before = bufs.folds.clone();
+        let mut copies = BTreeMap::new();
+        for (i, flow) in walk.body.iter().enumerate() {
+            if let Statement::Flow { src, target } = flow {
+                self.current_line.set(walk.lines.get(i).copied().unwrap_or(line));
+                self.reserve_fold_buffers(src, ir, bufs, counter)?;
+                let written = self.written_names(target);
+                if Self::reads_elsewhere(src, &written, false, &self.space_shapes) {
+                    let copy = self.reserve_snapshot(ir, bufs, &written, &format!("{label}.f{i}"));
+                    copies.insert(i, copy);
+                }
+            }
+        }
+
+        ir.push_str(&format!(
+            "  ; Walk {loop_id}: [{}] along axis {a}, {items} items, one at a time\n",
+            walk.source
+        ));
+        let walk_label = format!("⍀{a} {} (line {line})", walk.source);
+        self.walk_items.borrow_mut().insert(walk_label.clone(), items);
+        let outer_loop = self.in_loop.replace(Some(walk_label));
+        ir.push_str(&format!("  br label %{label}.header\n\n{label}.header:\n"));
+        ir.push_str(&format!(
+            "  %{label}.i = phi i64 [ 0, %{pred} ], [ %{label}.i.next, %{label}.latch ]\n"
+        ));
+        ir.push_str(&format!("  %{label}.more = icmp ult i64 %{label}.i, {items}\n"));
+        ir.push_str(&format!(
+            "  br i1 %{label}.more, label %{label}.item, label %{label}.end\n\n{label}.item:\n"
+        ));
+        // The item: a run of `inner` cells from each block before the axis.
+        let at = format!("%{label}.at");
+        ir.push_str(&format!("  {at} = mul i64 %{label}.i, {inner}\n"));
+        let mut inner_pred = self.emit_runs(
+            ir,
+            &format!("{label}.in"),
+            &format!("{label}.item"),
+            item_cells / inner,
+            inner,
+            (&item_ptr, inner, "0"),
+            (&src_ptr, items * inner, &at),
+        );
+
+        for (i, flow) in walk.body.iter().enumerate() {
+            let Statement::Flow { src: flow_src, target } = flow else {
+                continue;
+            };
+            self.current_line.set(walk.lines.get(i).copied().unwrap_or(line));
+            let ptr = match target {
+                FlowTarget::Var(t) => self.lookup(bufs, t)?,
+                FlowTarget::Equilibrium => self.lookup(bufs, "OUTPUT")?,
+            };
+            let flabel = format!("{label}.f{i}");
+            let written = self.written_names(target);
+            let was = copies.get(&i).map(|copy| self.take_snapshot(ir, bufs, &written, &ptr, copy));
+            inner_pred = self.emit_sweep(
+                flow_src,
+                target,
+                &ptr,
+                ir,
+                bufs,
+                &inner_pred,
+                &flabel,
+                &format!("Walk {loop_id} flow {i}"),
+                counter,
+                None,
+            )?;
+            if let Some(was) = was {
+                bufs.map.extend(was);
+            }
+        }
+
+        // Each kept space into its history, at this item's place.
+        for (k, (step, history)) in walk.kept.iter().enumerate() {
+            let value = self.shape_for(step);
+            let cells = value.iter().product::<usize>().max(1);
+            let run = value[a.min(value.len())..].iter().product::<usize>().max(1);
+            let step_ptr = self.lookup(bufs, step)?;
+            let hist_ptr = self.lookup(bufs, history)?;
+            let at = format!("%{label}.h{k}.at");
+            ir.push_str(&format!("  {at} = mul i64 %{label}.i, {run}\n"));
+            inner_pred = self.emit_runs(
+                ir,
+                &format!("{label}.h{k}"),
+                &inner_pred,
+                cells / run,
+                run,
+                (&hist_ptr, items * run, &at),
+                (&step_ptr, run, "0"),
+            );
+        }
+        ir.push_str(&format!("  br label %{label}.latch\n\n{label}.latch:\n"));
+        ir.push_str(&format!("  %{label}.i.next = add i64 %{label}.i, 1\n"));
+        ir.push_str(&format!("  br label %{label}.header\n\n{label}.end:\n"));
+        let _ = inner_pred;
+        bufs.parallel = was_parallel;
+        bufs.folds = folds_before;
+        *self.in_loop.borrow_mut() = outer_loop;
+        self.current_line.set(line);
+        Ok(format!("{label}.end"))
+    }
+
+    /// Copy `blocks` runs of `run` cells: run `b` from
+    /// `src + b * src_stride + src_at` to `dst + b * dst_stride + dst_at`.
+    /// Returns the block control flow lands on.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_runs(
+        &self,
+        ir: &mut String,
+        label: &str,
+        pred: &str,
+        blocks: usize,
+        run: usize,
+        dst: (&str, usize, &str),
+        src: (&str, usize, &str),
+    ) -> String {
+        let elem = self.precision.llvm_type();
+        let align = self.precision.bytes();
+        let bytes = run * align;
+        let (dst_ptr, dst_stride, dst_at) = dst;
+        let (src_ptr, src_stride, src_at) = src;
+        let copy = |ir: &mut String, b: &str| {
+            ir.push_str(&format!("  %{label}.do = mul i64 {b}, {dst_stride}\n"));
+            ir.push_str(&format!("  %{label}.d = add i64 %{label}.do, {dst_at}\n"));
+            ir.push_str(&format!("  %{label}.so = mul i64 {b}, {src_stride}\n"));
+            ir.push_str(&format!("  %{label}.s = add i64 %{label}.so, {src_at}\n"));
+            ir.push_str(&format!(
+                "  %{label}.dp = getelementptr inbounds {elem}, ptr {dst_ptr}, i64 %{label}.d\n"
+            ));
+            ir.push_str(&format!(
+                "  %{label}.sp = getelementptr inbounds {elem}, ptr {src_ptr}, i64 %{label}.s\n"
+            ));
+            ir.push_str(&format!(
+                "  call void @llvm.memcpy.p0.p0.i64(ptr align {align} %{label}.dp, ptr align {align} %{label}.sp, i64 {bytes}, i1 false)\n"
+            ));
+        };
+        if blocks <= 1 {
+            copy(ir, "0");
+            return pred.to_string();
+        }
+        ir.push_str(&format!("  br label %{label}.loop\n\n{label}.loop:\n"));
+        ir.push_str(&format!(
+            "  %{label}.b = phi i64 [ 0, %{pred} ], [ %{label}.b.next, %{label}.loop ]\n"
+        ));
+        copy(ir, &format!("%{label}.b"));
+        ir.push_str(&format!("  %{label}.b.next = add i64 %{label}.b, 1\n"));
+        ir.push_str(&format!("  %{label}.more = icmp ult i64 %{label}.b.next, {blocks}\n"));
+        ir.push_str(&format!(
+            "  br i1 %{label}.more, label %{label}.loop, label %{label}.done\n\n{label}.done:\n"
+        ));
+        format!("{label}.done")
     }
 
     /// Lanes per vector step at this precision.
@@ -1741,7 +1996,7 @@ impl LlvmCodeGen {
         match expr {
             Expr::Var(name) => displaced && names.contains(name),
             Expr::Number(_) | Expr::Index { .. } | Expr::Call { .. } => false,
-            Expr::Reduce { .. } | Expr::Scan { .. } => false,
+            Expr::Reduce { .. } | Expr::Scan { .. } | Expr::Grade { .. } => false,
             Expr::AuditTrace(inner) | Expr::Builtin { operand: inner, .. } => again(inner, displaced),
             Expr::Shift { operand, .. }
             | Expr::Rotate { operand, .. }
@@ -2121,7 +2376,7 @@ impl LlvmCodeGen {
         counter: &mut usize,
     ) -> Result<String> {
         // The sweeps emitted here run every round, which `explain` says.
-        *self.in_loop.borrow_mut() = Some(target.to_string());
+        *self.in_loop.borrow_mut() = Some(format!("⇒ {target}"));
         let emitted = self.emit_iterate_rounds(prelude, src, target, ir, bufs, pred, loop_id, counter);
         *self.in_loop.borrow_mut() = None;
         emitted
@@ -2456,6 +2711,16 @@ impl LlvmCodeGen {
                 self.reserve_fold_buffers(lhs, ir, bufs, counter)?;
                 self.reserve_fold_buffers(rhs, ir, bufs, counter)?;
             }
+            Expr::Grade { operand, .. } => {
+                self.reserve_fold_buffers(operand, ir, bufs, counter)?;
+                let cells = self.precomputed_shape(expr).iter().product::<usize>().max(1);
+                *counter += 1;
+                let buffer = self.emit_scratch(ir, &format!("grade{}_buf", *counter), cells, &mut bufs.heap);
+                if bufs.parallel {
+                    self.share(ir, &buffer);
+                }
+                bufs.folds.insert(expr as *const Expr as usize, buffer);
+            }
             Expr::Reduce { axis, operand, .. } | Expr::Scan { axis, operand, .. } => {
                 self.reserve_fold_buffers(operand, ir, bufs, counter)?;
                 let running = matches!(expr, Expr::Scan { .. });
@@ -2546,8 +2811,82 @@ impl LlvmCodeGen {
                 block =
                     self.emit_fold(expr, *op, *axis, operand, ir, bufs, &block, counter, true)?;
             }
+            Expr::Grade { down, axis, operand } => {
+                self.emit_grade(expr, *down, *axis, operand, ir, bufs, counter)?;
+            }
         }
         Ok(block)
+    }
+
+    /// A grade: the runtime sorts each line's positions, stably, into the
+    /// grade's own buffer, which the sweep then reads as it reads a fold's.
+    /// The operand is a space, so there is nothing to compute first.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_grade(
+        &self,
+        node: &Expr,
+        down: bool,
+        axis: Option<usize>,
+        operand: &Expr,
+        ir: &mut String,
+        bufs: &mut Buffers,
+        counter: &mut usize,
+    ) -> Result<()> {
+        let glyph = if down { "⍒" } else { "⍋" };
+        let name = Self::place_name(operand).ok_or_else(|| HarmonyDisruption::LoweringErr {
+            line: self.current_line.get(),
+            detail: format!(
+                "{glyph} grades a declared space, so it cannot be applied to a computed value. Flow the sub-expression into its own space first."
+            ),
+        })?;
+        let mut src = self.lookup(bufs, &name)?;
+        // On the pool a `⇒` swaps its two grids each round through the
+        // table of pointers the parts read; the space's own pointer is the
+        // grid before the first round, so the current one is read there.
+        if bufs.parallel {
+            let slot = self.slots.borrow().get(&src).copied();
+            if let Some(slot) = slot {
+                let at = self.ctx_slot(ir, slot);
+                *counter += 1;
+                let current = format!("%grade{}_src", *counter);
+                ir.push_str(&format!("  {current} = load ptr, ptr {at}\n"));
+                src = current;
+            }
+        }
+        let shape = self.shape_for(&name);
+        let a = axis.unwrap_or_else(|| crate::ast::default_axis(&shape));
+        if a >= shape.len() {
+            return Err(HarmonyDisruption::LoweringErr {
+                line: self.current_line.get(),
+                detail: format!("{glyph} along axis {a} of {shape:?}, which has no such axis"),
+            });
+        }
+        let extent = shape[a].max(1);
+        let inner: usize = shape[a + 1..].iter().product::<usize>().max(1);
+        let outer: usize = shape[..a].iter().product::<usize>().max(1);
+        let cells = outer * extent * inner;
+        let key = node as *const Expr as usize;
+        let buffer = match bufs.folds.get(&key) {
+            Some(reserved) => reserved.clone(),
+            None => {
+                *counter += 1;
+                let b = self.emit_scratch(ir, &format!("grade{}_buf", *counter), cells, &mut bufs.heap);
+                if bufs.parallel {
+                    self.share(ir, &b);
+                }
+                bufs.folds.insert(key, b.clone());
+                b
+            }
+        };
+        let width = if self.precision.bytes() == 4 { "f32" } else { "f64" };
+        ir.push_str(&format!(
+            "  ; {glyph}{name} along axis {a} of {shape:?}: {outer}x{inner} lines of {extent}\n"
+        ));
+        ir.push_str(&format!(
+            "  call void @rho_rt_grade_{width}(ptr {src}, ptr {buffer}, i64 {outer}, i64 {extent}, i64 {inner}, i32 {})\n",
+            i32::from(down)
+        ));
+        Ok(())
     }
 
     /// One fold: an outer loop over the cells that survive, and an inner loop
@@ -2989,6 +3328,18 @@ impl LlvmCodeGen {
                         _ => None,
                     })
                     .collect::<Vec<_>>(),
+                // A walk writes its item, its body's spaces and its
+                // histories.
+                Statement::Walk { item, body, kept, .. } => std::iter::once(item.clone())
+                    .chain(body.iter().filter_map(|flow| match flow {
+                        Statement::Flow {
+                            target: FlowTarget::Var(t),
+                            ..
+                        } => Some(t.clone()),
+                        _ => None,
+                    }))
+                    .chain(kept.iter().map(|(_, h)| h.clone()))
+                    .collect::<Vec<_>>(),
                 _ => Vec::new(),
             }))
             .collect()
@@ -3131,6 +3482,7 @@ impl LlvmCodeGen {
             // scalar and addresses each cell itself.
             Expr::Reduce { .. }
             | Expr::Scan { .. }
+            | Expr::Grade { .. }
             | Expr::Index { .. }
             | Expr::Rotate { .. }
             | Expr::Reverse { .. }
@@ -3381,7 +3733,7 @@ impl LlvmCodeGen {
                 nested.push(*axis);
                 self.stretched_contiguously(operand, result_shape, &nested, width, shifted)
             }
-            Expr::Reduce { .. } | Expr::Scan { .. } => {
+            Expr::Reduce { .. } | Expr::Scan { .. } | Expr::Grade { .. } => {
                 fits(Self::lifted_shape(&self.precomputed_shape(expr), lifts))
             }
             Expr::Index { operand, .. } => match Self::expr_shape(operand, &self.space_shapes) {
@@ -3429,7 +3781,7 @@ impl LlvmCodeGen {
             }
             // A fold or scan is read from its own buffer; whether that buffer
             // is stretched is decided by the read below, not by its contents.
-            Expr::Reduce { .. } | Expr::Scan { .. } => {
+            Expr::Reduce { .. } | Expr::Scan { .. } | Expr::Grade { .. } => {
                 Self::lifted_shape(&self.precomputed_shape(expr), lifts) != result_shape
             }
             // An index is laid out like the operand it measures; a reshape
@@ -3595,8 +3947,9 @@ impl LlvmCodeGen {
                 self.emit_shift(operand, *dir, *axis, ir, bufs, idx, counter, mode)
             }
 
-            // The fold or scan ran before this sweep started; read its result.
-            Expr::Reduce { .. } | Expr::Scan { .. } => {
+            // The fold, scan or grade ran before this sweep started; read
+            // its result.
+            Expr::Reduce { .. } | Expr::Scan { .. } | Expr::Grade { .. } => {
                 let key = expr as *const Expr as usize;
                 let ptr = bufs
                     .folds
@@ -4844,7 +5197,7 @@ impl LlvmCodeGen {
         let temp_rt = format!("{output_path}.rt.c");
         let (kernel_o, rt_o) = (format!("{output_path}.kernel.o"), format!("{output_path}.rt.o"));
         fs::write(&temp_ll, ir)?;
-        let renames: String = ["scratch", "zeroize", "run", "parts", "fp_enter", "fp_leave"]
+        let renames: String = ["scratch", "zeroize", "run", "parts", "fp_enter", "fp_leave", "grade_f64", "grade_f32"]
             .iter()
             .map(|f| format!("#define rho_rt_{f} {prefix}_rt_{f}\n"))
             .collect();
@@ -4901,7 +5254,7 @@ impl LlvmCodeGen {
 /// before the sweep that reads it.
 fn fold_count(expr: &Expr) -> usize {
     match expr {
-        Expr::Reduce { operand, .. } | Expr::Scan { operand, .. } => 1 + fold_count(operand),
+        Expr::Reduce { operand, .. } | Expr::Scan { operand, .. } | Expr::Grade { operand, .. } => 1 + fold_count(operand),
         Expr::Var(_) | Expr::Number(_) | Expr::Index { .. } => 0,
         Expr::AuditTrace(inner)
         | Expr::Builtin { operand: inner, .. }

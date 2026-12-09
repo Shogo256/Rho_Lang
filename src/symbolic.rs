@@ -312,6 +312,26 @@ impl Builder<'_> {
             }
             // A constraint speaks about any cell, so its coordinate is a free
             // value within the axis; the operand is only measured.
+            // A grade's cell is a position along its axis: a whole number
+            // below the axis's length, as an index's is.
+            Expr::Grade { down, axis, operand } => {
+                let extent = place_name(operand)
+                    .and_then(|name| axis_geometry(&self.shape_of(&name), *axis))
+                    .map(|(_, extent)| extent);
+                let glyph = if *down { "⍒" } else { "⍋" };
+                match extent {
+                    Some(extent) => Sym::Coordinate {
+                        name: format!(
+                            "{glyph}{}{}@{}",
+                            place_name(operand).unwrap_or_default(),
+                            axis.map(|a| a.to_string()).unwrap_or_default(),
+                            offset_tag(offset)
+                        ),
+                        extent,
+                    },
+                    None => Sym::Free(format!("{glyph}@{}", offset_tag(offset))),
+                }
+            }
             Expr::Index { axis, operand } => {
                 let extent = place_name(operand)
                     .and_then(|name| axis_geometry(&self.shape_of(&name), *axis))
@@ -482,6 +502,46 @@ pub fn expand(block: &ToposBlock, tau: f64) -> Expansion {
                 iterate_target.push(Some(target.clone()));
                 def_lines.push(block.line_of(index));
             }
+            // A walk carries values from item to item, which a one-cell
+            // view of the program cannot follow: every space it writes is a
+            // free value, read as a loop's iterate is, before its body as
+            // after. Its flows are definitions too, so what they divide by
+            // and take roots of is still looked at.
+            Statement::Walk { source, axis, item, body, kept, .. } => {
+                let line = block.line_of(index);
+                if let Ok(made) = walk_shapes(source, *axis, item, body, kept, &shapes) {
+                    for (name, shape) in made {
+                        shapes.entry(name).or_insert(shape);
+                    }
+                }
+                let mut written: Vec<String> = vec![item.clone()];
+                for flow in body {
+                    if let Statement::Flow { target: FlowTarget::Var(t), .. } = flow {
+                        written.push(t.clone());
+                    }
+                }
+                written.extend(kept.iter().map(|(_, h)| h.clone()));
+                for name in &written {
+                    defs.push((name.clone(), Expr::Var(name.clone())));
+                    looped.push(true);
+                    iterate_target.push(None);
+                    def_lines.push(line);
+                }
+                for flow in body {
+                    if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+                        defs.push((t.clone(), src.clone()));
+                        looped.push(true);
+                        iterate_target.push(None);
+                        def_lines.push(line);
+                    }
+                }
+                for name in kept.iter().map(|(_, h)| h) {
+                    defs.push((name.clone(), Expr::Var(name.clone())));
+                    looped.push(true);
+                    iterate_target.push(None);
+                    def_lines.push(line);
+                }
+            }
             Statement::Constraint(expr) => {
                 constraints.push((defs.len(), expr.clone(), block.line_of(index)))
             }
@@ -589,8 +649,9 @@ fn collect_divisions(
                 collect_divisions(arg, at, line, builder, out);
             }
         }
-        // An index measures its operand and never evaluates it.
-        Expr::Var(_) | Expr::Number(_) | Expr::Index { .. } => {}
+        // An index measures its operand and never evaluates it; a grade
+        // reads a space and divides nothing.
+        Expr::Var(_) | Expr::Number(_) | Expr::Index { .. } | Expr::Grade { .. } => {}
     }
 }
 
@@ -644,7 +705,7 @@ fn collect_domains(
                 collect_domains(arg, at, line, builder, out);
             }
         }
-        Expr::Var(_) | Expr::Number(_) | Expr::Index { .. } => {}
+        Expr::Var(_) | Expr::Number(_) | Expr::Index { .. } | Expr::Grade { .. } => {}
     }
 }
 
@@ -674,6 +735,13 @@ impl fmt::Display for ExprGlyphs<'_> {
                 Some(a) => write!(f, "⍳{a}{}", ExprGlyphs(operand)),
                 None => write!(f, "⍳{}", ExprGlyphs(operand)),
             },
+            Expr::Grade { down, axis, operand } => {
+                let glyph = if *down { "⍒" } else { "⍋" };
+                match axis {
+                    Some(a) => write!(f, "{glyph}{a}{}", ExprGlyphs(operand)),
+                    None => write!(f, "{glyph}{}", ExprGlyphs(operand)),
+                }
+            }
             Expr::Rotate { by, axis, operand } => match axis {
                 Some(a) => write!(f, "({by} ⌽{a} {})", ExprGlyphs(operand)),
                 None => write!(f, "({by} ⌽ {})", ExprGlyphs(operand)),

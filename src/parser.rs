@@ -32,7 +32,7 @@ pub fn validate_symbols(input: &str) -> Result<()> {
     let code_only = remove_comments(input);
 
     let allowed_unicode: HashSet<char> = [
-        '◯', '□', '▷', '▽', '△', '◇', '◈', '⍳', '⌽', '⍴', '⍉', '↑', '↓', '⌷', '~', '?', '+', '-', '×', '*', '/', '^', '⌈', '⌊', '|', '→', '⇒', '<', '>', '=', ':', '{', '}', '$', '&', '!',
+        '◯', '□', '▷', '▽', '△', '◇', '◈', '⍳', '⍋', '⍒', '⍀', '⌽', '⍴', '⍉', '↑', '↓', '⌷', '~', '?', '+', '-', '×', '*', '/', '^', '⌈', '⌊', '|', '→', '⇒', '<', '>', '=', ':', '{', '}', '$', '&', '!',
         '(', ')', '[', ']', ';', ',', '.', ' ', '\t', '\r', '\n', '_', '𝜏', 'τ'
     ].iter().cloned().collect();
 
@@ -102,6 +102,11 @@ pub fn normalize_ascii_aliases(input: &str) -> String {
         .replace(">.", "⌈")
         .replace("<.", "⌊")
         .replace("<>", "◇")
+        // Grade up and down, and the walk: `<|X`, `>|X`, `\.0 XS → X {`.
+        // Before `\` becomes ⍴ and before `<<`/`>>` become shifts.
+        .replace("<|", "⍋")
+        .replace(">|", "⍒")
+        .replace("\\.", "⍀")
         // [] never appears in an address binding, which is always &[0x...].
         .replace("[]", "□")
         .replace("->", "→")
@@ -130,10 +135,28 @@ fn parse_program_lines(program_lines: &ProgramLines, functions: &Functions) -> R
     with_functions(functions.clone(), || {
         let mut statements = Vec::new();
         let mut lines = Vec::new();
-        for (line_no, raw) in program_lines {
+        // Every name declared or written so far: what a walk's body carries
+        // rather than keeps per item.
+        let mut known: HashSet<String> = HashSet::new();
+        let mut rows = program_lines.iter();
+        while let Some((line_no, raw)) = rows.next() {
             // The topos braces may share a line with a statement.
             let text = raw.trim().trim_start_matches('{').trim_end_matches('}').trim();
             if text.is_empty() {
+                continue;
+            }
+            if text.starts_with('⍀') {
+                let walk = parse_walk(*line_no, raw.trim().trim_start_matches('{').trim(), &mut rows, &known)?;
+                if let Statement::Walk { kept, body, .. } = &walk {
+                    for flow in body {
+                        if let Statement::Flow { target: FlowTarget::Var(t), .. } = flow {
+                            known.insert(t.clone());
+                        }
+                    }
+                    known.extend(kept.iter().map(|(_, history)| history.clone()));
+                }
+                statements.push(walk);
+                lines.push(*line_no);
                 continue;
             }
             let parsed = parse_line(text).map_err(|e| match e {
@@ -167,11 +190,193 @@ fn parse_program_lines(program_lines: &ProgramLines, functions: &Functions) -> R
                 other => other,
             })?;
             if let Some(stmt) = parsed {
+                match &stmt {
+                    Statement::SpaceDef(d) => {
+                        known.insert(d.name.clone());
+                    }
+                    Statement::ExtBind(b) => {
+                        known.insert(b.space.name.clone());
+                    }
+                    Statement::Flow { target: FlowTarget::Var(t), .. } | Statement::Iterate { target: t, .. } => {
+                        known.insert(t.clone());
+                    }
+                    _ => {}
+                }
                 statements.push(stmt);
                 lines.push(*line_no);
             }
         }
         Ok::<_, HarmonyDisruption>((statements, lines))
+    })
+}
+
+/// Every space a statement reads when it runs.
+fn statement_reads(stmt: &Statement, out: &mut Vec<String>) {
+    match stmt {
+        Statement::Flow { src, .. } | Statement::Constraint(src) | Statement::AuditTrace(src) => expr_reads(src, out),
+        Statement::Iterate { prelude, src, .. } => {
+            prelude.iter().for_each(|p| statement_reads(p, out));
+            expr_reads(src, out);
+        }
+        Statement::Walk { source, body, .. } => {
+            out.push(source.clone());
+            body.iter().for_each(|b| statement_reads(b, out));
+        }
+        Statement::SpaceDef(_) | Statement::ExtBind(_) => {}
+    }
+}
+
+/// A walk keeps an item's own space for every item only where the program
+/// reads it after the walk; one read nowhere after is the item's alone and
+/// is gone when the walk ends, so a body may name its steps freely without
+/// paying a space as long as the walk for each.
+fn keep_read_histories(statements: &mut [Statement]) {
+    for i in 0..statements.len() {
+        let mut later = Vec::new();
+        statements[i + 1..].iter().for_each(|s| statement_reads(s, &mut later));
+        if let Statement::Walk { kept, .. } = &mut statements[i] {
+            kept.retain(|(_, history)| later.contains(history));
+        }
+    }
+}
+
+/// `⍀0 XS → X {`, the body's lines, and the `}` that closes it. The body
+/// may begin on the header's line, after the brace, and end on the line of
+/// the closing brace, before it.
+fn parse_walk<'a>(
+    line: usize,
+    header: &str,
+    rows: &mut impl Iterator<Item = &'a (usize, String)>,
+    known: &HashSet<String>,
+) -> Result<Statement> {
+    let at = |detail: String, line: usize| HarmonyDisruption::LoweringErr { detail, line };
+    let shape_of_header = "a walk is written `⍀0 XS → X {`, its flows, and `}`: XS is walked along axis 0 and each item is X";
+    let Some((head, first)) = header.split_once('{') else {
+        return Err(at(shape_of_header.to_string(), line));
+    };
+    let head = head.trim().strip_prefix('⍀').unwrap_or_default();
+    let digits: String = head.chars().take_while(char::is_ascii_digit).collect();
+    let axis = if digits.is_empty() { None } else { digits.parse().ok() };
+    let Some((source, item)) = head[digits.len()..].split_once('→') else {
+        return Err(at(shape_of_header.to_string(), line));
+    };
+    let (source, item) = (source.trim(), item.trim());
+    if !is_identifier(source) || !is_identifier(item) {
+        return Err(at(shape_of_header.to_string(), line));
+    }
+    if !known.contains(source) {
+        return Err(HarmonyDisruption::SpaceErr { space_name: source.to_string(), line });
+    }
+    if known.contains(item) {
+        return Err(at(
+            format!("the item of a walk is a name of its own; `{item}` is a space already"),
+            line,
+        ));
+    }
+
+    // The body's lines, up to the closing brace.
+    let mut body_lines: Vec<(usize, String)> = Vec::new();
+    let mut closed = false;
+    let take = |text: &str, line: usize, body_lines: &mut Vec<(usize, String)>| -> Result<bool> {
+        match text.find('}') {
+            Some(pos) => {
+                if !text[pos + 1..].trim().trim_end_matches('}').trim().is_empty() {
+                    return Err(at("nothing may follow a walk's closing brace on its line".to_string(), line));
+                }
+                let before = text[..pos].trim();
+                if !before.is_empty() {
+                    body_lines.push((line, before.to_string()));
+                }
+                Ok(true)
+            }
+            None => {
+                if !text.trim().is_empty() {
+                    body_lines.push((line, text.trim().to_string()));
+                }
+                Ok(false)
+            }
+        }
+    };
+    if take(first, line, &mut body_lines)? {
+        closed = true;
+    }
+    while !closed {
+        let Some((n, raw)) = rows.next() else {
+            return Err(at("the walk has no closing brace".to_string(), line));
+        };
+        closed = take(raw, *n, &mut body_lines)?;
+    }
+    if body_lines.is_empty() {
+        return Err(at("a walk needs a body of flows".to_string(), line));
+    }
+
+    // Each flow in order. A name written first here is the item's own; one
+    // that was there before is carried from item to item.
+    let mut own: Vec<String> = vec![item.to_string()];
+    let mut parsed: Vec<(Expr, String, usize)> = Vec::new();
+    for (n, text) in &body_lines {
+        let stmt = parse_line(text).map_err(|e| relined(e, *n))?;
+        match stmt {
+            Some(Statement::Flow { src, target: FlowTarget::Var(t) }) => {
+                if t == item {
+                    return Err(at(format!("the walk writes its item `{item}`; an item is read, not written"), *n));
+                }
+                if t == source {
+                    return Err(at(
+                        format!("the walk writes `{source}`, the space it walks; each item is read from it as it was before the walk, so write a space of its own"),
+                        *n,
+                    ));
+                }
+                if !known.contains(&t) && !own.contains(&t) {
+                    own.push(t.clone());
+                }
+                parsed.push((src, t, *n));
+            }
+            Some(Statement::Flow { target: FlowTarget::Equilibrium, .. }) => {
+                return Err(at(
+                    "a walk's body does not end the program: write OUTPUT after the walk".to_string(),
+                    *n,
+                ))
+            }
+            Some(Statement::Iterate { .. }) => {
+                return Err(at("a `⇒` inside a walk is not allowed".to_string(), *n))
+            }
+            _ => return Err(at("only flows may appear in a walk's body".to_string(), *n)),
+        }
+    }
+    let renamed: BTreeMap<String, String> =
+        own.iter().map(|n| (n.clone(), crate::ast::walk_step_name(n))).collect();
+
+    // An item's own space is this item's value: read before this item
+    // writes it, it would have to be last item's, which is what carrying is.
+    let mut written: HashSet<String> = [item.to_string()].into_iter().collect();
+    let mut body = Vec::new();
+    let mut lines = Vec::new();
+    for (src, t, n) in parsed {
+        let mut reads = Vec::new();
+        crate::ast::expr_reads(&src, &mut reads);
+        if let Some(early) = reads.iter().find(|r| own.contains(r) && !written.contains(*r)) {
+            return Err(at(
+                format!(
+                    "`{early}` is read before this item writes it: a space carried from one item to the next is written before the walk"
+                ),
+                n,
+            ));
+        }
+        written.insert(t.clone());
+        body.push(Statement::Flow {
+            src: crate::ast::rename_reads(&src, &renamed),
+            target: FlowTarget::Var(renamed.get(&t).cloned().unwrap_or(t)),
+        });
+        lines.push(n);
+    }
+    Ok(Statement::Walk {
+        source: source.to_string(),
+        axis,
+        item: crate::ast::walk_step_name(item),
+        body,
+        lines,
+        kept: own.iter().map(|n| (crate::ast::walk_step_name(n), n.clone())).collect(),
     })
 }
 
@@ -241,7 +446,8 @@ pub fn parse_rho_program(input: &str) -> Result<ToposBlock> {
         }
     }
 
-    let (statements, lines, origins) = expand_calls(statements, lines, &functions)?;
+    let (mut statements, lines, origins) = expand_calls(statements, lines, &functions)?;
+    keep_read_histories(&mut statements);
     let block = ToposBlock {
         statements,
         lines,
@@ -560,6 +766,26 @@ fn expand_calls(statements: Vec<Statement>, lines: Vec<usize>, functions: &Funct
                 prelude.extend(hoisted.into_iter().map(|(stmt, _, _)| stmt));
                 Statement::Iterate { prelude, src, target }
             }
+            // What a call in the body hoists runs for every item, so it
+            // goes into the body, before the flow that made the call.
+            Statement::Walk { source, axis, item, body, lines: body_lines, kept } => {
+                let mut expanded = Vec::new();
+                let mut expanded_lines = Vec::new();
+                for (flow, body_line) in body.into_iter().zip(body_lines) {
+                    let Statement::Flow { src, target } = flow else {
+                        continue;
+                    };
+                    let mut hoisted: Vec<(Statement, usize, Option<Origin>)> = Vec::new();
+                    let src = expander.expression(&src, body_line, &mut hoisted)?;
+                    for (stmt, l, _) in hoisted {
+                        expanded.push(stmt);
+                        expanded_lines.push(l);
+                    }
+                    expanded.push(Statement::Flow { src, target });
+                    expanded_lines.push(body_line);
+                }
+                Statement::Walk { source, axis, item, body: expanded, lines: expanded_lines, kept }
+            }
             other => other,
         };
         let origin = expander.inlined.take();
@@ -735,6 +961,11 @@ impl Expander<'_> {
                 axis: *axis,
                 operand: Box::new(self.expression(operand, call_line, out)?),
             },
+            Expr::Grade { down, axis, operand } => Expr::Grade {
+                down: *down,
+                axis: *axis,
+                operand: Box::new(self.expression(operand, call_line, out)?),
+            },
             Expr::AuditTrace(inner) => {
                 Expr::AuditTrace(Box::new(self.expression(inner, call_line, out)?))
             }
@@ -775,6 +1006,7 @@ fn substitute(expr: &Expr, binding: &BTreeMap<String, Expr>, locals: &BTreeMap<S
         Expr::Take { count, axis, operand } => Expr::Take { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Drop { count, axis, operand } => Expr::Drop { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Index { axis, operand } => Expr::Index { axis: *axis, operand: sub(operand) },
+        Expr::Grade { down, axis, operand } => Expr::Grade { down: *down, axis: *axis, operand: sub(operand) },
         Expr::Gather { index, operand } => Expr::Gather { index: sub(index), operand: sub(operand) },
         Expr::AuditTrace(inner) => Expr::AuditTrace(sub(inner)),
     }
@@ -906,6 +1138,14 @@ fn remove_comments(input: &str) -> String {
 }
 
 fn parse_line(line: &str) -> Result<Option<Statement>> {
+    // A walk spans lines and is read by the program block; one met here is
+    // in a function's body or a walk's.
+    if line.starts_with('⍀') {
+        return Err(HarmonyDisruption::LoweringErr {
+            detail: "a walk is a statement of the program block, written `⍀0 XS → X {`, its flows and `}`; not inside a function or another walk".to_string(),
+            line: 0,
+        });
+    }
     let line = line.trim();
     if line.is_empty() {
         return Ok(None);
@@ -1477,6 +1717,22 @@ pub fn parse_expr(expr_str: &str) -> Result<Expr> {
         }
     }
 
+    // Grade: ⍋X and ⍒X, the positions that put each line along an axis in
+    // order; ⍋0X names the axis.
+    for (glyph, down) in [('⍋', false), ('⍒', true)] {
+        if let Some(rest) = expr_str.strip_prefix(glyph) {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let operand_str = rest[digits.len()..].trim();
+            if !operand_str.is_empty() {
+                return Ok(Expr::Grade {
+                    down,
+                    axis: if digits.is_empty() { None } else { digits.parse().ok() },
+                    operand: Box::new(parse_expr(operand_str)?),
+                });
+            }
+        }
+    }
+
     // Index: ⍳X is the coordinate of each cell of X along an axis, from
     // zero; ⍳0X names the axis.
     if expr_str.starts_with('⍳') && expr_str.chars().count() > 1 {
@@ -1580,7 +1836,7 @@ fn is_sign_position(before: &str) -> bool {
         let mut tail = stripped.chars();
         let last = tail.next_back();
         let before_last = tail.next_back();
-        if matches!(last, Some('▷' | '▽' | '□' | '⍳' | '⌽' | '↑' | '↓'))
+        if matches!(last, Some('▷' | '▽' | '□' | '⍳' | '⌽' | '↑' | '↓' | '⍋' | '⍒'))
             || (matches!(last, Some('+' | '-' | '×' | '*' | '>' | '<'))
                 && matches!(before_last, Some('◇' | '◈')))
         {
@@ -1610,7 +1866,7 @@ fn is_sign_position(before: &str) -> bool {
             c,
             '+' | '-' | '×' | '*' | '/' | '^' | '⌈' | '⌊' | '|' | '>' | '<' | '=' | '('
                 | ':' | '→' | '◇' | '◈' | '▷' | '▽' | '□' | '⍳' | '⌽' | '⍴' | '⍉' | '↑' | '↓' | '⌷'
-                | '?'
+                | '⍋' | '⍒' | '?'
                 | '!' | '$'
         ),
     }
@@ -1720,6 +1976,26 @@ pub fn validate_space_declarations(block: &ToposBlock) -> Result<()> {
             Statement::Constraint(expr) | Statement::AuditTrace(expr) => {
                 check_expr_spaces(expr, &declared_spaces, line)?;
             }
+            Statement::Walk { source, item, body, lines, kept, .. } => {
+                if !declared_spaces.contains(source) {
+                    return Err(HarmonyDisruption::SpaceErr { space_name: source.clone(), line });
+                }
+                declared_spaces.insert(item.clone());
+                for (flow, body_line) in body.iter().zip(lines) {
+                    if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+                        check_expr_spaces(src, &declared_spaces, *body_line)?;
+                        declared_spaces.insert(t.clone());
+                        written.insert(t.clone());
+                    }
+                }
+                for (_, history) in kept {
+                    if BuiltinOp::ALL.contains(&history.as_str()) {
+                        return Err(HarmonyDisruption::GlyphErr { symbol: history.clone(), line, column: 1 });
+                    }
+                    declared_spaces.insert(history.clone());
+                    written.insert(history.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -1749,6 +2025,7 @@ fn check_expr_spaces(expr: &Expr, declared: &HashSet<String>, line: usize) -> Re
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
         | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. }
         | Expr::AuditTrace(inner) => {
             check_expr_spaces(inner, declared, line)?;
         }
@@ -1841,6 +2118,18 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
             | Expr::Reverse { operand: inner, .. }
             | Expr::Reshape { operand: inner, .. }
             | Expr::AuditTrace(inner) => check_broadcast(inner, shapes, line)?,
+            // A grade names an axis its operand has to have.
+            Expr::Grade { axis, operand, .. } => {
+                check_broadcast(operand, shapes, line)?;
+                if let (Some(a), Some(inner)) = (axis, get_expr_shape(operand, shapes)) {
+                    if *a >= inner.len() {
+                        return Err(HarmonyDisruption::LoweringErr {
+                            detail: format!("a grade along axis {a} of {inner:?}, which has no such axis"),
+                            line,
+                        });
+                    }
+                }
+            }
             // The positions are checked like any expression; the space read
             // is addressed absolutely and need not match them in shape.
             Expr::Gather { index, .. } => check_broadcast(index, shapes, line)?,
@@ -1915,6 +2204,7 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
             | Expr::Lift { operand, .. }
             | Expr::Scan { operand, .. }
             | Expr::Reduce { operand, .. }
+            | Expr::Grade { operand, .. }
             | Expr::AuditTrace(operand) => knows_every_space(operand, shapes),
         }
     }
@@ -1959,6 +2249,7 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
                 | Expr::Lift { operand, .. }
                 | Expr::Scan { operand, .. }
                 | Expr::Reduce { operand, .. }
+                | Expr::Grade { operand, .. }
                 | Expr::AuditTrace(operand) => shapeless_fold(operand, shapes),
                 Expr::Var(_) | Expr::Number(_) => None,
             }
@@ -2016,6 +2307,38 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
                     }
                     check_flow(src, None, &mut shapes, line)?
                 }
+                Statement::Walk { source, axis, item, body, lines, kept } => {
+                    let mut local = shapes.clone();
+                    if let Some(source_shape) = shapes.get(source) {
+                        if let Some((a, _)) = walk_axis(source_shape, *axis) {
+                            local.insert(item.clone(), walk_item_shape(source_shape, a));
+                        }
+                    }
+                    for (flow, body_line) in body.iter().zip(lines) {
+                        if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+                            let held = local.get(t).cloned();
+                            check_flow(src, Some(t), &mut local, *body_line)?;
+                            // A carried space is read by the next item as
+                            // it was: the body keeps its shape.
+                            if let (Some(held), Some(made)) = (held, get_expr_shape(src, &local)) {
+                                if held != made {
+                                    return Err(HarmonyDisruption::DimensionErr {
+                                        space_a: format!("{}", crate::symbolic::ExprGlyphs(src)),
+                                        shape_a: made,
+                                        space_b: t.clone(),
+                                        shape_b: held,
+                                        line: *body_line,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let made = walk_shapes(source, *axis, item, body, kept, &shapes)
+                        .map_err(|detail| HarmonyDisruption::LoweringErr { detail, line })?;
+                    for (name, shape) in made {
+                        shapes.insert(name, shape);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2049,6 +2372,14 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
                         shape_b: held,
                         line: block.line_of(index),
                     });
+                }
+            }
+            continue;
+        }
+        if let Statement::Walk { source, axis, item, body, kept, .. } = stmt {
+            if let Ok(made) = walk_shapes(source, *axis, item, body, kept, &space_shapes) {
+                for (name, shape) in made {
+                    space_shapes.insert(name, shape);
                 }
             }
             continue;

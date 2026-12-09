@@ -96,7 +96,21 @@ impl RhoDag {
 
         // 2. Build directed edges from flow statements (→) and iterations (⇒),
         // a loop's prelude flows included.
+        // A walk's item comes from the space it walks, and each history
+        // from the space it keeps: edges with no expression of their own.
+        let mut walk_reads: Vec<(Expr, String)> = Vec::new();
+        for stmt in &block.statements {
+            if let Statement::Walk { source, item, kept, .. } = stmt {
+                walk_reads.push((Expr::Var(source.clone()), item.clone()));
+                for (step, history) in kept {
+                    walk_reads.push((Expr::Var(step.clone()), history.clone()));
+                }
+            }
+        }
         let mut edges: Vec<(&Expr, String, &str)> = Vec::new();
+        for (src, target) in &walk_reads {
+            edges.push((src, target.clone(), "walk"));
+        }
         for stmt in &block.statements {
             match stmt {
                 Statement::Flow { src, target } => edges.push((
@@ -118,6 +132,13 @@ impl RhoDag {
                         }
                     }
                     edges.push((src, target.clone(), "iterate"));
+                }
+                Statement::Walk { body, .. } => {
+                    for flow in body {
+                        if let Statement::Flow { src, target: FlowTarget::Var(t) } = flow {
+                            edges.push((src, t.clone(), "walk"));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -219,6 +240,7 @@ fn extract_dependencies(expr: &Expr) -> Vec<String> {
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
         | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. }
         | Expr::AuditTrace(inner) => {
             deps.extend(extract_dependencies(inner));
         }

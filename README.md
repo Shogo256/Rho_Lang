@@ -15,9 +15,11 @@
 
 ρ writes computation over whole arrays — no indices, no loops. A shift reads a
 neighbour, a fold collapses an axis, a scan runs along one, a lift stretches
-one array against another, and `⇒` repeats a flow to a fixed point. Shapes are
-declared, so a program becomes a straight native kernel — or a JAX module, or
-a circuit — and every one of them is held to a reference interpreter.
+one array against another, a grade puts a line in order, `⇒` repeats a flow
+to a fixed point, and `⍀` walks an axis carrying a state from item to item.
+Shapes are declared, so a program becomes a straight native kernel — or a JAX
+module, or a circuit — and every one of them is held to a reference
+interpreter.
 
 ```rho
 {
@@ -70,6 +72,21 @@ cap is reached, and the kernel reports which: Jacobi relaxation, diffusion,
 distance fields, cellular automata, power iteration. Every round reads a
 finished grid.
 
+**State carried along an axis.** `⍀0 XS → X { flows }` runs the flows once
+for each item of XS, in order: a filter's state, a detector's alarm, a
+running estimate that is not a sum. A space the body writes that was there
+before is carried from item to item and left with the last item's value; a
+space it writes first is the item's own, and when the program reads it
+after the walk it holds every item's value, laid along the walked axis.
+`◈` is the walk whose step is `+ × ⌈ ⌊`; `⍀` takes any flows, so a state
+machine, a decay that stops while an alarm is up, or a sum capped from both
+sides is written as it is meant ([examples/cusum.rho](examples/cusum.rho)).
+
+**Order.** `⍋X` and `⍒X` grade each line along an axis: the positions that
+put it in rising or falling order, stably, a NaN after every number either
+way. With `⌷` a grade sorts — `(⍒X) ⌷ X` — and with `↑` it selects: the K
+largest of a line are `K ↑` that.
+
 **Functions.** `name:{ params body }` with an expression or a body of flows,
 called prefix (`smooth INPUT`) or, for two arguments, infix (`A mix B`).
 Expanded at compile time and usable at any shape; a body inside `⇒` runs
@@ -85,20 +102,26 @@ not accepted.
 
 **Three targets from one source.** A native shared library with a C ABI
 (SIMD, threads, fused flows), a JAX module (`jit` and `vmap`; `grad` over
-programs without `⇒`, which is a `while_loop`), and a SystemVerilog streaming pipeline
-(one cell per clock, fixed point, synthesised by Yosys).
+programs without `⇒`, which is a `while_loop`; a walk is a `lax.scan`), and a
+SystemVerilog streaming pipeline (one cell per clock, fixed point,
+synthesised by Yosys). The circuit does not take a walk or a grade yet, and
+says so with the line.
 
 **Programs people write in it.** Image filters and morphology, stencil PDE
 relaxation and diffusion, reaction–diffusion and cellular automata, Monte
 Carlo and procedural noise, small linear algebra (products, norms, softmax,
 layer normalisation), lookup and colour maps, FIR filtering and pulse
-shaping, distance fields for path planning — and the same programs as FPGA
-datapaths.
+shaping, distance fields for path planning, change detection and other
+stream state, top-K selection and medians — and the same programs as FPGA
+datapaths, walks and grades apart.
 
-**Not in the language, by decision.** Scatter, sort and grade, strings,
-nested arrays, data-dependent branching beyond `⇒`, an integer type, FFT —
-each would break the one property everything rests on, that a cell is one
-expression of other cells with a shape known in advance.
+**Not in the language, by decision.** Scatter, strings, nested arrays,
+data-dependent branching beyond `⇒`, an integer type, FFT — each would break
+the one property everything rests on, that a cell is one expression of other
+cells with a shape known in advance. A grade keeps it: its result has its
+operand's shape, and each cell is a position. A walk keeps it too: the body
+is flows over shapes known in advance, run a number of times the shape
+fixes.
 
 ## Quick start
 
@@ -228,6 +251,42 @@ engine.execute_spaces({"A": a, "B": b, "OUTPUT": c})
 ```
 
 ```rho
+{
+    /* the 32 largest of a million, and their positions */
+    INPUT:◯ □ 1048576
+    (⍒INPUT) → BY
+    (BY ⌷ INPUT) → SORTED
+    (32 ↑ SORTED) → TOP
+    (32 ↑ BY) → WHERE
+    TOP → =
+}
+```
+
+```rho
+{
+    /* an exponentially weighted mean and variance, and a flag where a sample
+       is four deviations out: a state carried from sample to sample */
+    XS:◯ □ 4096 1
+    M0:◯ □ 1
+    V0:◯ □ 1
+    M0 → MEAN
+    V0 → VAR
+    ⍀0 XS → X {
+        (X - MEAN) → D
+        (ind ((D × D) > (16.0 × VAR))) → FLAG
+        (MEAN + (0.05 × D)) → MEAN
+        (0.95 × (VAR + (0.05 × (D × D)))) → VAR
+    }
+    FLAG → =
+}
+```
+
+MEAN and VAR were written before the walk, so each sample reads what the one
+before left in them, and the caller reads the last; D and FLAG are each
+sample's own, and since FLAG is read after the walk it is kept for every
+sample, `[4096, 1]` like XS. D is read nowhere after and ends with the walk.
+
+```rho
 step:{ U
     (▷U + ▽U) → S
     (S / 4.0) → =
@@ -260,10 +319,11 @@ says the denominator ranges over `[-inf, +inf]`, which includes zero — that is
 the formula, not a compiler fault.
 
 The glyphs: shifts `▷ ▽`, folds `◇+ ◇× ◇> ◇<`, scans `◈`, lift `□`, fixed
-point `⇒`, coordinates `⍳`, the greater, lesser and residue `⌈ ⌊ |`, rotate
-`⌽`, reshape `⍴`, transpose `⍉`, take and drop `↑ ↓`, index by value `⌷`,
-roll `?`, `exp log sqrt sin cos abs ind`, and functions `name:{ params body }`
-called prefix or, for two, infix (`A mix B`). Every glyph has an ASCII alias;
+point `⇒`, walk `⍀`, coordinates `⍳`, the greater, lesser and residue `⌈ ⌊
+|`, rotate `⌽`, reshape `⍴`, transpose `⍉`, take and drop `↑ ↓`, index by
+value `⌷`, grade `⍋ ⍒`, roll `?`, `exp log sqrt sin cos abs ind`, and
+functions `name:{ params body }` called prefix or, for two, infix (`A mix
+B`). Every glyph has an ASCII alias;
 the wiki's Syntax Reference lists them all.
 
 ## C ABI
@@ -303,7 +363,9 @@ models round-to-nearest without infinities, subnormals or NaN.
    sweep split across threads. The circuit gives them too, in `real` and in
    fixed point. The JAX module gives them where XLA allows, and stays within
    one ulp at the scale of the space where XLA reorders a fold or uses its own
-   `exp`. A NaN is the one cell held as a value rather than as bits: where
+   `exp` — unless a later operation magnifies that ulp: a product fold under
+   `sin` of a large argument, or under a residue, comes out further apart
+   (the differential test's JAX leg found 2 such programs in 97 at seed 7). A NaN is the one cell held as a value rather than as bits: where
    the interpreter gives a NaN the kernel gives a NaN, and its sign, its
    payload and whether it is quiet are the machine's (x86-64 makes a negative
    one, aarch64 a positive one). *Checked by:* a differential test that compiles random programs on
@@ -335,12 +397,14 @@ models round-to-nearest without infinities, subnormals or NaN.
 3. **No data-dependent control flow.** Every cell evaluates the same
    expression; there are no branches, so no instruction sequence depends on
    the values. What still can: the address a `⌷` reads (a memory access), the
-   number of rounds a `⇒` takes, and the latency of division and square root
-   on processors where it varies. A program that must hide its data keeps
-   `⌷`'s positions public, has no `⇒`, and divides only by constants.
-   *Checked by:* the language itself, which has no branch to test, and
-   `rhoc --constant-time`, which refuses a program that does any of the three
-   (`--public` names the tables a position may come from).
+   number of rounds a `⇒` takes, which cells a grade compares and moves (a
+   sort), and the latency of division and square root on processors where it
+   varies. A walk runs as many items as its shape says. A program that must
+   hide its data keeps `⌷`'s positions and a grade's operand public, has no
+   `⇒`, and divides only by constants. *Checked by:* the language itself,
+   which has no branch to test, and `rhoc --constant-time`, which refuses a
+   program that does any of these (`--public` names the tables a position may
+   come from and the spaces a grade may order).
    `rho_kernel_zeroize` overwrites what a call leaves in memory.
 
 4. **No out-of-bounds access.** Shapes are static, shifts pad zero, `⌷` reads
@@ -355,9 +419,9 @@ models round-to-nearest without infinities, subnormals or NaN.
    NaN. *Checked by:* the differential test, which holds every claim to what
    the kernel produced (refutation, not proof).
 
-6. **Termination.** A flow is a finite sweep; a `⇒` stops on the tolerance
-   or the cap, and the kernel says which. *Checked by:* the cap is required
-   at compile time.
+6. **Termination.** A flow is a finite sweep, a walk a finite run of them;
+   a `⇒` stops on the tolerance or the cap, and the kernel says which.
+   *Checked by:* the cap is required at compile time.
 
 7. **Performance is the memory bus.** On grids past the cache a sweep runs at
    the machine's bandwidth; a chain of flows is one sweep, a `⇒` round is one

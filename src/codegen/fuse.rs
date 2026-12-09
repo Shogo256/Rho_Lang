@@ -50,7 +50,8 @@ fn reads(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Reshape { operand: inner, .. }
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
-        | Expr::Drop { operand: inner, .. } => reads(inner, out),
+        | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. } => reads(inner, out),
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             reads(lhs, out);
             reads(rhs, out);
@@ -80,7 +81,8 @@ fn occurrences(expr: &Expr, name: &str) -> usize {
         | Expr::Reshape { operand: inner, .. }
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
-        | Expr::Drop { operand: inner, .. } => occurrences(inner, name),
+        | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. } => occurrences(inner, name),
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             occurrences(lhs, name) + occurrences(rhs, name)
         }
@@ -107,7 +109,8 @@ fn pointwise(expr: &Expr, name: &str, placed: bool) -> bool {
         | Expr::Reshape { operand: inner, .. }
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
-        | Expr::Drop { operand: inner, .. } => pointwise(inner, name, true),
+        | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. } => pointwise(inner, name, true),
         Expr::BinaryOp { lhs, rhs, .. } => pointwise(lhs, name, placed) && pointwise(rhs, name, placed),
         Expr::Gather { index, operand } => pointwise(index, name, placed) && pointwise(operand, name, true),
         Expr::Call { args, .. } => args.iter().all(|a| pointwise(a, name, placed)),
@@ -135,6 +138,7 @@ fn portable(expr: &Expr) -> bool {
         | Expr::Take { .. }
         | Expr::Drop { .. }
         | Expr::Gather { .. }
+        | Expr::Grade { .. }
         | Expr::Call { .. } => false,
     }
 }
@@ -143,7 +147,7 @@ fn portable(expr: &Expr) -> bool {
 /// its own ahead of the sweep that reads it, once per place it is written.
 fn folds(expr: &Expr) -> bool {
     match expr {
-        Expr::Reduce { .. } | Expr::Scan { .. } => true,
+        Expr::Reduce { .. } | Expr::Scan { .. } | Expr::Grade { .. } => true,
         Expr::Var(_) | Expr::Number(_) => false,
         Expr::AuditTrace(inner)
         | Expr::Builtin { operand: inner, .. }
@@ -188,6 +192,7 @@ fn substitute(expr: &Expr, name: &str, value: &Expr) -> Expr {
         Expr::Transpose { axes, operand } => Expr::Transpose { axes: axes.clone(), operand: sub(operand) },
         Expr::Take { count, axis, operand } => Expr::Take { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Drop { count, axis, operand } => Expr::Drop { count: *count, axis: *axis, operand: sub(operand) },
+        Expr::Grade { down, axis, operand } => Expr::Grade { down: *down, axis: *axis, operand: sub(operand) },
         Expr::Gather { index, operand } => Expr::Gather { index: sub(index), operand: sub(operand) },
         Expr::Call { name: f, args } => Expr::Call { name: f.clone(), args: args.iter().map(|a| substitute(a, name, value)).collect() },
     }
@@ -201,6 +206,14 @@ fn writes_of(stmt: &Statement) -> Vec<String> {
         Statement::Iterate { prelude, target, .. } => {
             let mut w = vec![target.clone()];
             w.extend(prelude.iter().flat_map(writes_of));
+            w
+        }
+        // A walk writes its body's spaces once per item, and its histories:
+        // none of them is a space written once.
+        Statement::Walk { body, kept, .. } => {
+            let mut w: Vec<String> = body.iter().flat_map(writes_of).collect();
+            w.extend(body.iter().flat_map(writes_of));
+            w.extend(kept.iter().map(|(_, h)| h.clone()));
             w
         }
         _ => Vec::new(),
@@ -217,6 +230,7 @@ fn evaluated(stmt: &Statement) -> Vec<&Expr> {
             e.push(src);
             e
         }
+        Statement::Walk { body, .. } => body.iter().flat_map(evaluated).collect(),
         _ => Vec::new(),
     }
 }
@@ -239,6 +253,15 @@ pub fn fuse(block: &ToposBlock) -> (ToposBlock, BTreeMap<String, String>) {
         }
     }
     let written_once = |name: &str| writes.get(name) == Some(&1);
+    // A walk reads the space it walks by place, item by item, and not
+    // through an expression: such a space is never fused away.
+    let walked: BTreeSet<String> = statements
+        .iter()
+        .filter_map(|s| match s {
+            Statement::Walk { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
 
     // The program's flows, in order: a fused reader may itself be fused on.
     for i in 0..statements.len() {
@@ -249,7 +272,7 @@ pub fn fuse(block: &ToposBlock) -> (ToposBlock, BTreeMap<String, String>) {
             } if t != "OUTPUT" => (src.clone(), t.clone()),
             _ => continue,
         };
-        if !written_once(&name) || !portable(&src) {
+        if !written_once(&name) || !portable(&src) || walked.contains(&name) {
             continue;
         }
         let readers: Vec<usize> = (i + 1..statements.len())
@@ -308,7 +331,7 @@ pub fn fuse(block: &ToposBlock) -> (ToposBlock, BTreeMap<String, String>) {
                 } => (src.clone(), t.clone()),
                 _ => continue,
             };
-            if !written_once(&name) || !portable(&e) || read_after[i].contains(&name) {
+            if !written_once(&name) || !portable(&e) || read_after[i].contains(&name) || walked.contains(&name) {
                 continue;
             }
             let mut readers: Vec<Option<usize>> = (p + 1..prelude.len())

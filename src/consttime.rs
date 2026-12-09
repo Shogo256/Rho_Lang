@@ -53,7 +53,8 @@ fn public(expr: &Expr, known: &BTreeSet<String>) -> bool {
         | Expr::Reshape { operand: inner, .. }
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
-        | Expr::Drop { operand: inner, .. } => public(inner, known),
+        | Expr::Drop { operand: inner, .. }
+        | Expr::Grade { operand: inner, .. } => public(inner, known),
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             public(lhs, known) && public(rhs, known)
         }
@@ -85,6 +86,13 @@ fn breaches(expr: &Expr, known: &BTreeSet<String>, line: usize, out: &mut Vec<Br
         Expr::Builtin { op, operand } => {
             if matches!(op, BuiltinOp::Sqrt | BuiltinOp::Exp | BuiltinOp::Log | BuiltinOp::Sin | BuiltinOp::Cos) {
                 say(&format!("`{}` has a latency that can follow its operand", op.name()));
+            }
+            breaches(operand, known, line, out);
+        }
+        // A sort's comparisons and moves follow the values it orders.
+        Expr::Grade { operand, .. } => {
+            if !public(operand, known) {
+                say("`⍋` and `⍒` order by value: which cells they compare and move follows the data; name the space with --public if it holds no secret");
             }
             breaches(operand, known, line, out);
         }
@@ -134,6 +142,27 @@ pub fn check(block: &ToposBlock, public_spaces: &BTreeSet<String>) -> Vec<Breach
                 if public(src, &known) && !tainted.contains(&name) {
                     known.insert(name);
                 } else {
+                    known.remove(&name);
+                    tainted.insert(name);
+                }
+            }
+            // A walk runs once per item, a count fixed by the shape: its
+            // flows are held to the same rules, and everything it writes
+            // is taken to carry a secret.
+            Statement::Walk { item, body, lines, kept, .. } => {
+                for (flow, body_line) in body.iter().zip(lines) {
+                    if let Statement::Flow { src, .. } = flow {
+                        breaches(src, &known, *body_line, &mut out);
+                    }
+                }
+                let mut written = vec![item.clone()];
+                for flow in body {
+                    if let Statement::Flow { target: FlowTarget::Var(t), .. } = flow {
+                        written.push(t.clone());
+                    }
+                }
+                written.extend(kept.iter().map(|(_, h)| h.clone()));
+                for name in written {
                     known.remove(&name);
                     tainted.insert(name);
                 }

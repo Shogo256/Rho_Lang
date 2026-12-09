@@ -81,7 +81,7 @@ impl Numbers {
     /// A literal cell.
     fn lit(self, v: f64) -> String {
         match self {
-            Numbers::Real => format!("$bitstoreal(64'h{:016X})", v.to_bits()),
+            Numbers::Real => format!("rho_lit(64'h{:016X})", v.to_bits()),
             Numbers::Fixed { width, frac } => {
                 let raw = fixed_raw(v, width, frac);
                 format!("{width}'sh{:0w$X}", raw as u64 & mask(width), w = width.div_ceil(4) as usize)
@@ -1864,6 +1864,21 @@ fn emit_replay(sv: &mut String, r: &Replay, numbers: Numbers) {
         );
         let _ = writeln!(sv, "  end");
     }
+    // Inside a loop, the reading waits for a round to have begun. A source
+    // from outside the loop is captured as soon as it streams past, which
+    // can be before the loop has its starting grid; read back then, the
+    // stage behind it handed the loop a cell in the very clock the first
+    // round's start was clearing the stage, the loop's writer counted it,
+    // and the round never reached its count (found by difftest: a starting
+    // grid made of two folds, replayed, arrived late).
+    let begun = match &r.round_reset {
+        Some(rs) => {
+            let _ = writeln!(sv, "  logic rpg{k};  // a round has begun");
+            let _ = writeln!(sv, "  always_ff @(posedge clk) if (rst) rpg{k} <= 1'b0; else if ({rs}) rpg{k} <= 1'b1;");
+            format!(" && rpg{k}")
+        }
+        None => String::new(),
+    };
     let _ = writeln!(sv, "  always_ff @(posedge clk) begin : replay{k}");
     let _ = writeln!(sv, "    logic all_captured;");
     let _ = writeln!(sv, "    if ({restart}) begin");
@@ -1873,7 +1888,7 @@ fn emit_replay(sv: &mut String, r: &Replay, numbers: Numbers) {
     let done: Vec<String> = all.iter().map(|(n, st)| format!("(rpc{k}_{} == {})", ident(n), st.cells)).collect();
     let _ = writeln!(sv, "      all_captured = {};", done.join(" && "));
     let _ = writeln!(sv, "      case (rps{k})");
-    let _ = writeln!(sv, "        0: if (all_captured) begin rps{k} <= 1; rpi{k} <= 0; end");
+    let _ = writeln!(sv, "        0: if (all_captured{begun}) begin rps{k} <= 1; rpi{k} <= 0; end");
     let _ = writeln!(sv, "        1: begin");
     for (name, _) in &r.main {
         let sid = ident(name);
@@ -2426,6 +2441,16 @@ fn functions(numbers: Numbers) -> String {
 }
 
 const REAL_FUNCTIONS: &str = r#"
+  // A literal, kept apart from the arithmetic around it. Verilator gathers
+  // the constants of a sum of reals to the front — `(a + 49) + b` became
+  // `49 + (a + b)`, which rounds otherwise — even with its optimiser off.
+  // A call it does not inline is not a constant to it.
+  function automatic real rho_lit(input logic [63:0] bits);
+    /*verilator no_inline_task*/
+    return $bitstoreal(bits);
+  endfunction
+  // NaN read from the bits: an all-ones exponent with a fraction. `x != x`
+  // says the same in IEEE arithmetic, but Verilator 5.02x folds it to false.
   // NaN read from the bits: an all-ones exponent with a fraction. `x != x`
   // says the same in IEEE arithmetic, but Verilator 5.02x folds it to false.
   function automatic logic rho_is_nan(input real x);

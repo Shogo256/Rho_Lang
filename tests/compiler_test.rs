@@ -6316,3 +6316,35 @@ fn test_a_shift_reads_a_space_larger_than_the_grid() {
     unsafe { func(input.as_ptr(), output.as_mut_ptr(), 5) };
     assert_eq!(output, expected);
 }
+
+/// Two faults of the circuit that 1.3 had and difftest found once its
+/// programs changed. A starting grid made of two folds is captured and
+/// replayed, so it reaches the loop late; a turn of a space from outside
+/// the loop, replayed inside it, had then begun streaming already, and in
+/// the clock the first round's start cleared the stage behind it the loop
+/// counted one cell too many and never finished a round. And Verilator
+/// gathers the constants of a sum of reals to the front, so `(a + 49) + b`
+/// was simulated as `49 + (a + b)`.
+#[test]
+fn test_a_circuit_loop_waits_for_its_round_and_keeps_a_sums_order() {
+    if !verilator_available() {
+        eprintln!("verilator not found: circuit test skipped");
+        return;
+    }
+    use rho_lang::codegen::sv::Numbers;
+    let late = "{\n    INPUT:◯ □ 3 4\n    (◇<1 INPUT) → T0\n    ((◇+0 INPUT) + (◇>0 INPUT)) → T2\n    (-4 ↑0 T0) ⇒ T2\n    T2 → =\n}";
+    let order = "{\n    INPUT:◯ □ 8 1\n    (▷0INPUT) → T1\n    (((sin T1) + (7.0 ^ 2.0)) + (▷T1)) → T1\n    T1 → =\n}";
+    for (name, source, shape) in [("late", late, vec![3, 4]), ("order", order, vec![8, 1])] {
+        let cells: usize = shape.iter().product();
+        let grid: Vec<f64> = (0..cells).map(|i| ((i as f64) * 1.37).sin() * 9.0 + 0.125).collect();
+        let block = parse_rho_program(source).unwrap();
+        let options = Options { tau: 0.0, max_sweeps: 8 };
+        let mut env: Env<f64> = Env::new();
+        env.insert("INPUT".to_string(), Grid::from(shape.clone(), grid.clone()));
+        let meant = interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.clone();
+        let circuit = rho_lang::codegen::sv::emit(&block, 0.0, Some(8), Numbers::Real).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new(&format!("target/sv_fault_{name}")), std::slice::from_ref(&grid))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(bits(&run.output), bits(&meant), "{name}: circuit vs interpreter");
+    }
+}

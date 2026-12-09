@@ -6261,3 +6261,58 @@ fn test_rhoc_refuses_what_a_target_cannot_do() {
         assert!(String::from_utf8_lossy(&out.stderr).contains(says), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// A space larger than every input and the output — here a comparison
+/// stretched to [4, 6] from [4, 1] and [1, 6] — read shifted along axis 1.
+/// The shift's past-the-end test measured against element_count() (6), so
+/// every cell of GE after the sixth read as zero and the kernel gave the sum
+/// of GE alone, 4 3 3 2 2 1. Found by BPU's zscreen against rhoc 1.3.1.
+#[test]
+fn test_a_shift_reads_a_space_larger_than_the_grid() {
+    let source = r#"{
+        D:◯ □ 4 1
+        BD:◯ □ 1 6
+        (ind (D >= BD)) → GE
+        (◇+0 (GE - ▽1 GE)) → =
+    }"#;
+    let d = vec![0.0, 1.0, 2.0, 3.0];
+    let bd = vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("D".to_string(), Grid::from(vec![4, 1], d.clone()));
+    env.insert("BD".to_string(), Grid::from(vec![1, 6], bd.clone()));
+    let expected = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert_eq!(expected, vec![1.0, 0.0, 1.0, 0.0, 1.0, 1.0]);
+
+    let out = run_spaces(
+        "shift_wide",
+        source,
+        &[("D", d), ("BD", bd), ("OUTPUT", vec![0.0; 6])],
+    );
+    assert_eq!(out["OUTPUT"], expected);
+
+    // Through the bounded entrypoint too, given the whole grid: a space
+    // larger than the grid is the kernel's own and is swept whole.
+    let source = r#"{
+        INPUT:◯ □ 5
+        (ind ((□1 INPUT) >= (□0 INPUT))) → GE
+        (◇+0 (GE - ▽1 GE)) → =
+    }"#;
+    let input = vec![3.0, 1.0, 4.0, 1.0, 5.0];
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![5], input.clone()));
+    let expected = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert_eq!(run_kernel("shift_wide_args", source, &input), expected);
+
+    let mut codegen = LlvmCodeGen::new("shift_wide_bounded");
+    let ir = codegen.generate_llvm_ir(&block).unwrap();
+    let so_path = "target/shift_wide_bounded.so";
+    assert!(codegen.compile_to_so(&ir, so_path).is_ok());
+    let lib = rho_lang::dl::Library::open(std::path::Path::new(so_path)).unwrap();
+    let func: unsafe extern "C" fn(*const f64, *mut f64, i64) =
+        unsafe { lib.get("rho_kernel_exec_bounded").unwrap() };
+    let mut output = vec![0.0; 5];
+    unsafe { func(input.as_ptr(), output.as_mut_ptr(), 5) };
+    assert_eq!(output, expected);
+}

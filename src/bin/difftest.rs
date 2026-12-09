@@ -568,6 +568,33 @@ fn program(rng: &mut Rng, dims: &str, shape: &[usize]) -> (String, Option<Vec<us
         }
     }
 
+    // One rank-2 program in four builds a space larger than every input and
+    // the output — a line stretched against itself, an outer product — and
+    // reads it shifted along either axis. Every other intermediate is at
+    // most the grid, so nothing else reaches past element_count(), which a
+    // shift was once clamped to: `GE - ▽1 GE` over a stretched comparison
+    // read zero past the grid's length (found from BPU's zscreen).
+    if shape.len() == 2 && rng.below(4) == 0 {
+        let axis = rng.below(2);
+        let m = shape[1 - axis];
+        body.push_str(&format!("    (◇+{axis} INPUT) → LINE\n"));
+        let wide = match rng.below(3) {
+            0 => "(ind ((□1 LINE) >= (□0 LINE)))",
+            1 => "((□1 LINE) × (□0 LINE))",
+            _ => "((□1 LINE) - (□0 LINE))",
+        };
+        body.push_str(&format!("    {wide} → WIDE\n"));
+        body.push_str(&format!(
+            "    (◇+{} (WIDE - ({}{} WIDE))) → BACK\n",
+            rng.below(2),
+            ["▷", "▽"][rng.below(2)],
+            rng.below(2)
+        ));
+        spaces.push(("LINE".to_string(), vec![m]));
+        spaces.push(("WIDE".to_string(), vec![m, m]));
+        spaces.push(("BACK".to_string(), vec![m]));
+    }
+
     let final_shape = spaces[rng.below(spaces.len())].1.clone();
     body.push_str(&format!(
         "    {} → OUTPUT\n",

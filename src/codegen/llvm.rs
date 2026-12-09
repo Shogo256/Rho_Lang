@@ -3066,8 +3066,12 @@ impl LlvmCodeGen {
         // is at most element_count(), which a smaller intermediate — a fold's
         // result, say — does not reach, so it is clamped to this flow's own
         // cells too: the limit alone wrote past the end of such a buffer.
-        if bufs.bound.starts_with('%') {
-            if cells >= self.elements {
+        // A space larger than element_count() belongs to the kernel, never
+        // to the caller's buffers, so a bounded call fills it whole: swept
+        // only as far as the caller's limit, a fold over it read a grid
+        // whose tail was never written.
+        if bufs.bound.starts_with('%') && cells <= self.elements {
+            if cells == self.elements {
                 return bufs.bound.clone();
             }
             let clamped = Self::fresh(counter);
@@ -4244,12 +4248,23 @@ impl LlvmCodeGen {
             // A scalar step can sit on the very edge, and a bounded call may stop
             // short of the declared grid, so clamp before touching memory.
             Mode::Scalar(_) => {
+                // The limit is the shifted space's own length. A bounded
+                // call's runtime limit counts the caller's cells, which a
+                // space larger than element_count() (a lifted comparison,
+                // an outer product) does not share: measured against it, a
+                // read past the first element_count() cells of such a space
+                // was taken for the edge and gave zero.
+                let own = shape.iter().product::<usize>().max(1);
+                let limit = if bufs.bound.starts_with('%') && own <= self.elements {
+                    bufs.bound.clone()
+                } else {
+                    own.to_string()
+                };
                 let past_end = Self::fresh(counter);
                 let skip = Self::fresh(counter);
                 let clamped = Self::fresh(counter);
                 ir.push_str(&format!(
-                    "  {past_end} = icmp uge i64 {base}, {}\n",
-                    bufs.bound
+                    "  {past_end} = icmp uge i64 {base}, {limit}\n"
                 ));
                 ir.push_str(&format!("  {skip} = or i1 {at_edge}, {past_end}\n"));
                 ir.push_str(&format!(

@@ -311,6 +311,17 @@ pub enum Expr {
         axis: Option<usize>,
         operand: Box<Expr>,
     },
+    /// `◐ C A B` — A's cell where C's is not zero, B's where it is: a
+    /// choice, cell by cell, that passes the chosen value through untouched,
+    /// so a NaN or an infinity on the side not chosen goes nowhere, which
+    /// `(C × A) + ((1 - C) × B)` cannot promise. A NaN in C is not zero, as
+    /// `ind` reads it. The three stretch against each other as the operands
+    /// of `+` do.
+    Pick {
+        mask: Box<Expr>,
+        then: Box<Expr>,
+        other: Box<Expr>,
+    },
     AuditTrace(Box<Expr>), // $
     /// `smooth X`, `blend A (B + C)` — a call to a function the program
     /// defined above. Exists only between parsing and expansion: every call
@@ -532,6 +543,16 @@ pub fn expr_shape(
                 (None, Some(r)) => Some(r),
                 (None, None) => None,
             }
+        }
+        Expr::Pick { mask, then, other } => {
+            let mut shape: Option<Vec<usize>> = None;
+            for part in [mask, then, other] {
+                shape = match (shape, expr_shape(part, shapes)) {
+                    (Some(l), Some(r)) => Some(broadcast_shapes(&l, &r)?),
+                    (l, r) => l.or(r),
+                };
+            }
+            shape
         }
         // A call is expanded before shapes are asked for.
         Expr::Number(_) | Expr::Call { .. } => None,
@@ -835,6 +856,11 @@ pub fn expr_reads(expr: &Expr, out: &mut Vec<String>) {
             expr_reads(lhs, out);
             expr_reads(rhs, out);
         }
+        Expr::Pick { mask, then, other } => {
+            expr_reads(mask, out);
+            expr_reads(then, out);
+            expr_reads(other, out);
+        }
         Expr::Call { args, .. } => args.iter().for_each(|a| expr_reads(a, out)),
     }
 }
@@ -847,6 +873,7 @@ pub fn rename_reads(expr: &Expr, renamed: &std::collections::BTreeMap<String, St
         Expr::Number(v) => Expr::Number(*v),
         Expr::Shift { dir, axis, operand } => Expr::Shift { dir: *dir, axis: *axis, operand: again(operand) },
         Expr::BinaryOp { op, lhs, rhs } => Expr::BinaryOp { op: op.clone(), lhs: again(lhs), rhs: again(rhs) },
+        Expr::Pick { mask, then, other } => Expr::Pick { mask: again(mask), then: again(then), other: again(other) },
         Expr::Builtin { op, operand } => Expr::Builtin { op: *op, operand: again(operand) },
         Expr::Rotate { by, axis, operand } => Expr::Rotate { by: *by, axis: *axis, operand: again(operand) },
         Expr::Reverse { axis, operand } => Expr::Reverse { axis: *axis, operand: again(operand) },

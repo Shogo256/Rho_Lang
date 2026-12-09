@@ -91,6 +91,8 @@ pub enum Sym {
         what: String,
         inner: Box<Sym>,
     },
+    /// `◐`: one of two values, which one the mask decides cell by cell.
+    Either(Box<Sym>, Box<Sym>),
     /// A named function applied to a value.
     Named {
         op: BuiltinOp,
@@ -401,6 +403,15 @@ impl Builder<'_> {
                 }
             }
 
+            // Either value, whole: the one not chosen goes nowhere. The mask
+            // is built for what it obliges, as a gather's position is.
+            Expr::Pick { mask, then, other } => {
+                let _ = self.build(mask, before, offset);
+                Sym::Either(
+                    Box::new(self.build(then, before, offset)),
+                    Box::new(self.build(other, before, offset)),
+                )
+            }
             Expr::BinaryOp { op, lhs, rhs } => {
                 let l = self.build(lhs, before, offset);
                 let r = self.build(rhs, before, offset);
@@ -630,6 +641,13 @@ fn collect_divisions(
             collect_divisions(index, at, line, builder, out);
             collect_divisions(operand, at, line, builder, out);
         }
+        // Both values are computed whichever is chosen, so a division in
+        // either is one the program performs.
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                collect_divisions(part, at, line, builder, out);
+            }
+        }
         Expr::Shift { operand: inner, .. }
         | Expr::Reduce { operand: inner, .. }
         | Expr::Scan { operand: inner, .. }
@@ -688,6 +706,11 @@ fn collect_domains(
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             collect_domains(lhs, at, line, builder, out);
             collect_domains(rhs, at, line, builder, out);
+        }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                collect_domains(part, at, line, builder, out);
+            }
         }
         Expr::Shift { operand: inner, .. }
         | Expr::Reduce { operand: inner, .. }
@@ -797,6 +820,13 @@ impl fmt::Display for ExprGlyphs<'_> {
             Expr::BinaryOp { op, lhs, rhs } => {
                 write!(f, "({} {} {})", ExprGlyphs(lhs), op, ExprGlyphs(rhs))
             }
+            Expr::Pick { mask, then, other } => write!(
+                f,
+                "(◐ {} {} {})",
+                ExprGlyphs(mask),
+                ExprGlyphs(then),
+                ExprGlyphs(other)
+            ),
         }
     }
 }

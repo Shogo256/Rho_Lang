@@ -87,6 +87,14 @@ put it in rising or falling order, stably, a NaN after every number either
 way. With `⌷` a grade sorts — `(⍒X) ⌷ X` — and with `↑` it selects: the K
 largest of a line are `K ↑` that.
 
+**Choice.** `◐ C A B` (ASCII `<?>`) is A's cell where C holds and B's where it does
+not, each passed through untouched, so an infinity or a NaN on the side not
+taken goes nowhere — where `(C × A) + ((1 - C) × B)` would make it a NaN.
+C is read as `ind` reads it: a comparison written there is its truth, also
+where the left side is zero; any other value holds where it is not zero. A
+comparison stored in a space first is its mask, not its truth: store
+`ind (A > B)` to keep the truth.
+
 **Functions.** `name:{ params body }` with an expression or a body of flows,
 called prefix (`smooth INPUT`) or, for two arguments, infix (`A mix B`).
 Expanded at compile time and usable at any shape; a body inside `⇒` runs
@@ -321,7 +329,8 @@ the formula, not a compiler fault.
 The glyphs: shifts `▷ ▽`, folds `◇+ ◇× ◇> ◇<`, scans `◈`, lift `□`, fixed
 point `⇒`, walk `⍀`, coordinates `⍳`, the greater, lesser and residue `⌈ ⌊
 |`, rotate `⌽`, reshape `⍴`, transpose `⍉`, take and drop `↑ ↓`, index by
-value `⌷`, grade `⍋ ⍒`, roll `?`, `exp log sqrt sin cos abs ind`, and
+value `⌷`, grade `⍋ ⍒`, roll `?`, `exp log sqrt sin cos abs ind`, the
+choice `◐ C A B` (the one glyph written as a call: it takes three), and
 functions `name:{ params body }` called prefix or, for two, infix (`A mix
 B`). Every glyph has an ASCII alias;
 the wiki's Syntax Reference lists them all.

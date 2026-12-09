@@ -32,7 +32,7 @@ pub fn validate_symbols(input: &str) -> Result<()> {
     let code_only = remove_comments(input);
 
     let allowed_unicode: HashSet<char> = [
-        '◯', '□', '▷', '▽', '△', '◇', '◈', '⍳', '⍋', '⍒', '⍀', '⌽', '⍴', '⍉', '↑', '↓', '⌷', '~', '?', '+', '-', '×', '*', '/', '^', '⌈', '⌊', '|', '→', '⇒', '<', '>', '=', ':', '{', '}', '$', '&', '!',
+        '◯', '□', '▷', '▽', '△', '◇', '◈', '⍳', '⍋', '⍒', '⍀', '◐', '⌽', '⍴', '⍉', '↑', '↓', '⌷', '~', '?', '+', '-', '×', '*', '/', '^', '⌈', '⌊', '|', '→', '⇒', '<', '>', '=', ':', '{', '}', '$', '&', '!',
         '(', ')', '[', ']', ';', ',', '.', ' ', '\t', '\r', '\n', '_', '𝜏', 'τ'
     ].iter().cloned().collect();
 
@@ -97,6 +97,9 @@ pub fn normalize_ascii_aliases(input: &str) -> String {
         // <.> before <>, and both before << and >>, so a scan is not read as a
         // fold and neither is read as two shifts.
         .replace("<.>", "◈")
+        // The choice, `<?> C A B`. `?` is a prefix roll, so no `>` can
+        // follow it in a program written before: the spelling meant nothing.
+        .replace("<?>", "◐")
         // The greater and the lesser of two, spelled after the fold glyphs
         // `◇>` and `◇<` that mean the same thing.
         .replace(">.", "⌈")
@@ -912,6 +915,11 @@ impl Expander<'_> {
                 index: Box::new(self.expression(index, call_line, out)?),
                 operand: Box::new(self.expression(operand, call_line, out)?),
             },
+            Expr::Pick { mask, then, other } => Expr::Pick {
+                mask: Box::new(self.expression(mask, call_line, out)?),
+                then: Box::new(self.expression(then, call_line, out)?),
+                other: Box::new(self.expression(other, call_line, out)?),
+            },
             Expr::Builtin { op, operand } => Expr::Builtin {
                 op: *op,
                 operand: Box::new(self.expression(operand, call_line, out)?),
@@ -1008,6 +1016,7 @@ fn substitute(expr: &Expr, binding: &BTreeMap<String, Expr>, locals: &BTreeMap<S
         Expr::Index { axis, operand } => Expr::Index { axis: *axis, operand: sub(operand) },
         Expr::Grade { down, axis, operand } => Expr::Grade { down: *down, axis: *axis, operand: sub(operand) },
         Expr::Gather { index, operand } => Expr::Gather { index: sub(index), operand: sub(operand) },
+        Expr::Pick { mask, then, other } => Expr::Pick { mask: sub(mask), then: sub(then), other: sub(other) },
         Expr::AuditTrace(inner) => Expr::AuditTrace(sub(inner)),
     }
 }
@@ -1445,6 +1454,26 @@ pub fn parse_expr(expr_str: &str) -> Result<Expr> {
         });
     }
 
+    // The choice, `◐ C A B`: the one glyph written as a call is, its three
+    // arguments after it — names, numbers or bracketed expressions — since
+    // the operators take two and a choice takes three. It binds as a
+    // prefix call does.
+    if let Some(rest) = expr_str.strip_prefix('◐') {
+        let operands = split_operands(rest);
+        if operands.len() != 3 {
+            return Err(HarmonyDisruption::LoweringErr {
+                detail: format!(
+                    "`◐` takes 3 arguments, a mask and the two values it chooses between, not {}; an argument that is a sum or a product needs parentheses",
+                    operands.len()
+                ),
+                line: 0,
+            });
+        }
+        let mut parts = operands.iter().map(|o| parse_expr(o).map(Box::new));
+        let (mask, then, other) = (parts.next().unwrap()?, parts.next().unwrap()?, parts.next().unwrap()?);
+        return Ok(Expr::Pick { mask, then, other });
+    }
+
     // A named function: `exp X`, `ind (A > B)`. The name has to be followed by
     // whitespace or a bracket, so a space called `expansion` stays a space.
     for name in BuiltinOp::ALL {
@@ -1866,7 +1895,7 @@ fn is_sign_position(before: &str) -> bool {
             c,
             '+' | '-' | '×' | '*' | '/' | '^' | '⌈' | '⌊' | '|' | '>' | '<' | '=' | '('
                 | ':' | '→' | '◇' | '◈' | '▷' | '▽' | '□' | '⍳' | '⌽' | '⍴' | '⍉' | '↑' | '↓' | '⌷'
-                | '⍋' | '⍒' | '?'
+                | '⍋' | '⍒' | '◐' | '?'
                 | '!' | '$'
         ),
     }
@@ -2033,6 +2062,11 @@ fn check_expr_spaces(expr: &Expr, declared: &HashSet<String>, line: usize) -> Re
             check_expr_spaces(lhs, declared, line)?;
             check_expr_spaces(rhs, declared, line)?;
         }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                check_expr_spaces(part, declared, line)?;
+            }
+        }
         Expr::Call { args, .. } => {
             for arg in args {
                 check_expr_spaces(arg, declared, line)?;
@@ -2130,6 +2164,29 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
                     }
                 }
             }
+            // The three stretch against each other as two operands do; the
+            // first pair that cannot is the one named.
+            Expr::Pick { mask, then, other } => {
+                let parts = [mask, then, other];
+                for part in parts {
+                    check_broadcast(part, shapes, line)?;
+                }
+                for (i, a) in parts.iter().enumerate() {
+                    for b in &parts[i + 1..] {
+                        if let (Some(l), Some(r)) = (get_expr_shape(a, shapes), get_expr_shape(b, shapes)) {
+                            if broadcast_shapes(&l, &r).is_none() {
+                                return Err(HarmonyDisruption::DimensionErr {
+                                    space_a: format!("{}", crate::symbolic::ExprGlyphs(a)),
+                                    shape_a: l,
+                                    space_b: format!("{}", crate::symbolic::ExprGlyphs(b)),
+                                    shape_b: r,
+                                    line,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             // The positions are checked like any expression; the space read
             // is addressed absolutely and need not match them in shape.
             Expr::Gather { index, .. } => check_broadcast(index, shapes, line)?,
@@ -2191,6 +2248,7 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
             Expr::Gather { index, operand } => {
                 knows_every_space(index, shapes) && knows_every_space(operand, shapes)
             }
+            Expr::Pick { mask, then, other } => [mask, then, other].iter().all(|p| knows_every_space(p, shapes)),
             Expr::Call { args, .. } => args.iter().all(|a| knows_every_space(a, shapes)),
             Expr::Shift { operand, .. }
             | Expr::Builtin { operand, .. }
@@ -2235,6 +2293,9 @@ pub fn validate_dimension_shapes(block: &ToposBlock) -> Result<()> {
                 }
                 Expr::Gather { index, operand } => {
                     shapeless_fold(index, shapes).or_else(|| shapeless_fold(operand, shapes))
+                }
+                Expr::Pick { mask, then, other } => {
+                    [mask, then, other].iter().find_map(|p| shapeless_fold(p, shapes))
                 }
                 Expr::Call { args, .. } => args.iter().find_map(|a| shapeless_fold(a, shapes)),
                 Expr::Shift { operand, .. }

@@ -56,6 +56,11 @@ fn reads(expr: &Expr, out: &mut BTreeSet<String>) {
             reads(lhs, out);
             reads(rhs, out);
         }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                reads(part, out);
+            }
+        }
         Expr::Call { args, .. } => {
             for a in args {
                 reads(a, out);
@@ -86,6 +91,7 @@ fn occurrences(expr: &Expr, name: &str) -> usize {
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             occurrences(lhs, name) + occurrences(rhs, name)
         }
+        Expr::Pick { mask, then, other } => [mask, then, other].iter().map(|p| occurrences(p, name)).sum(),
         Expr::Call { args, .. } => args.iter().map(|a| occurrences(a, name)).sum(),
     }
 }
@@ -112,6 +118,7 @@ fn pointwise(expr: &Expr, name: &str, placed: bool) -> bool {
         | Expr::Drop { operand: inner, .. }
         | Expr::Grade { operand: inner, .. } => pointwise(inner, name, true),
         Expr::BinaryOp { lhs, rhs, .. } => pointwise(lhs, name, placed) && pointwise(rhs, name, placed),
+        Expr::Pick { mask, then, other } => [mask, then, other].iter().all(|p| pointwise(p, name, placed)),
         Expr::Gather { index, operand } => pointwise(index, name, placed) && pointwise(operand, name, true),
         Expr::Call { args, .. } => args.iter().all(|a| pointwise(a, name, placed)),
     }
@@ -130,6 +137,7 @@ fn portable(expr: &Expr) -> bool {
         | Expr::Scan { operand: inner, .. }
         | Expr::Shift { operand: inner, .. } => portable(inner),
         Expr::BinaryOp { lhs, rhs, .. } => portable(lhs) && portable(rhs),
+        Expr::Pick { mask, then, other } => portable(mask) && portable(then) && portable(other),
         Expr::Index { .. }
         | Expr::Rotate { .. }
         | Expr::Reverse { .. }
@@ -161,6 +169,7 @@ fn folds(expr: &Expr) -> bool {
         | Expr::Take { operand: inner, .. }
         | Expr::Drop { operand: inner, .. } => folds(inner),
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => folds(lhs) || folds(rhs),
+        Expr::Pick { mask, then, other } => folds(mask) || folds(then) || folds(other),
         Expr::Call { args, .. } => args.iter().any(folds),
     }
 }
@@ -194,6 +203,7 @@ fn substitute(expr: &Expr, name: &str, value: &Expr) -> Expr {
         Expr::Drop { count, axis, operand } => Expr::Drop { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Grade { down, axis, operand } => Expr::Grade { down: *down, axis: *axis, operand: sub(operand) },
         Expr::Gather { index, operand } => Expr::Gather { index: sub(index), operand: sub(operand) },
+        Expr::Pick { mask, then, other } => Expr::Pick { mask: sub(mask), then: sub(then), other: sub(other) },
         Expr::Call { name: f, args } => Expr::Call { name: f.clone(), args: args.iter().map(|a| substitute(a, name, value)).collect() },
     }
 }

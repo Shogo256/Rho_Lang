@@ -314,7 +314,7 @@ fn balanced_whole(t: &str) -> bool {
 /// Every identifier in the source that names a space or a function, with
 /// the built-in names: what a misspelt name could have meant.
 fn known_names(source: &str) -> Vec<String> {
-    let mut names: Vec<String> = ["exp", "log", "sqrt", "sin", "cos", "abs", "ind"].iter().map(|s| s.to_string()).collect();
+    let mut names: Vec<String> = crate::ast::BuiltinOp::ALL.iter().map(|s| s.to_string()).collect();
     for line in source.lines() {
         let t = line.trim();
         // `NAME:◯ □ …`, `&[0x…]:NAME:◯ □ …`, `name:{ …`

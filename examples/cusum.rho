@@ -13,8 +13,9 @@
        (MEAN, VAR, UP, DOWN, SEEN, ALARM), so one block of samples hands it
        to the next. FLAG is ALARM after each sample, one per sample.
 
-       A choice between two values is written with `ind`: `(C × A) + ((1.0
-       - C) × B)` is A where C is 1 and B where it is 0. Write `(A × B) op C`
+       A choice between two values is `◐ C A B` (`<?> C A B`): A where C holds, B
+       where it does not, each passed through untouched, so a NaN or an
+       infinity on the side not taken goes nowhere. Write `(A × B) op C`
        with the parentheses: ρ reads right to left. */
     XS:◯ □ 4096 1
     MEAN0:◯ □ 1
@@ -32,7 +33,6 @@
     ALARM0 → ALARM
 
     ⍀0 XS → X {
-        (ind (SEEN == 0.0)) → FIRST
         (1.0 / ((SEEN ⌊ 255.0) + 1.0)) → ALPHA
         (X - MEAN) → D
         (sqrt VAR) → SIGMA
@@ -44,20 +44,19 @@
         /* the alarm, with hysteresis */
         (ind (UPN < SIGMA)) × (ind (DOWNN < SIGMA)) → CALM
         (ind (SEEN >= 256.0)) × ((ind (UPN > (8.0 × SIGMA))) ⌈ (ind (DOWNN > (8.0 × SIGMA)))) → RISE
-        ((ALARM × (1.0 - CALM)) + ((1.0 - ALARM) × RISE)) → ALARMN
+        (◐ ALARM (1.0 - CALM) RISE) → ALARMN
 
         /* the baseline learns only from what is normal */
         (MEAN + (ALPHA × D)) → MEANL
         ((1.0 - ALPHA) × (VAR + (ALPHA × (D × D)))) → VARL
-        ((ALARMN × MEAN) + ((1.0 - ALARMN) × MEANL)) → MEANN
-        ((ALARMN × VAR) + ((1.0 - ALARMN) × VARL)) → VARN
 
         /* the first sample only sets the mean */
-        ((FIRST × X) + ((1.0 - FIRST) × MEANN)) → MEAN
-        ((FIRST × VAR) + ((1.0 - FIRST) × VARN)) → VAR
-        ((FIRST × UP) + ((1.0 - FIRST) × UPN)) → UP
-        ((FIRST × DOWN) + ((1.0 - FIRST) × DOWNN)) → DOWN
-        ((FIRST × ALARM) + ((1.0 - FIRST) × ALARMN)) → ALARM
+        (ind (SEEN == 0.0)) → FIRST
+        (◐ FIRST X (◐ ALARMN MEAN MEANL)) → MEAN
+        (◐ FIRST VAR (◐ ALARMN VAR VARL)) → VAR
+        (◐ FIRST UP UPN) → UP
+        (◐ FIRST DOWN DOWNN) → DOWN
+        (◐ FIRST ALARM ALARMN) → ALARM
         (SEEN + 1.0) → SEEN
         ALARM → FLAG
     }

@@ -1273,6 +1273,9 @@ impl LlvmCodeGen {
             | Expr::Reduce { operand: inner, .. }
             | Expr::Grade { operand: inner, .. } => self.turn_kind(inner),
             Expr::BinaryOp { lhs, rhs, .. } => self.turn_kind(lhs).or_else(|| self.turn_kind(rhs)),
+            Expr::Pick { mask, then, other } => {
+                self.turn_kind(mask).or_else(|| self.turn_kind(then)).or_else(|| self.turn_kind(other))
+            }
         }
     }
 
@@ -1308,6 +1311,7 @@ impl LlvmCodeGen {
             | Expr::Reduce { operand: inner, .. }
             | Expr::Grade { operand: inner, .. } => self.turns(inner),
             Expr::BinaryOp { lhs, rhs, .. } => self.turns(lhs) || self.turns(rhs),
+            Expr::Pick { mask, then, other } => self.turns(mask) || self.turns(then) || self.turns(other),
         }
     }
 
@@ -2012,6 +2016,9 @@ impl LlvmCodeGen {
             }
             Expr::Gather { index, operand } => again(operand, true) || again(index, displaced),
             Expr::BinaryOp { lhs, rhs, .. } => again(lhs, displaced) || again(rhs, displaced),
+            Expr::Pick { mask, then, other } => {
+                again(mask, displaced) || again(then, displaced) || again(other, displaced)
+            }
         }
     }
 
@@ -2711,6 +2718,11 @@ impl LlvmCodeGen {
                 self.reserve_fold_buffers(lhs, ir, bufs, counter)?;
                 self.reserve_fold_buffers(rhs, ir, bufs, counter)?;
             }
+            Expr::Pick { mask, then, other } => {
+                for part in [mask, then, other] {
+                    self.reserve_fold_buffers(part, ir, bufs, counter)?;
+                }
+            }
             Expr::Grade { operand, .. } => {
                 self.reserve_fold_buffers(operand, ir, bufs, counter)?;
                 let cells = self.precomputed_shape(expr).iter().product::<usize>().max(1);
@@ -2800,6 +2812,11 @@ impl LlvmCodeGen {
             Expr::BinaryOp { lhs, rhs, .. } => {
                 block = self.emit_fold_prepass(lhs, ir, bufs, &block, counter)?;
                 block = self.emit_fold_prepass(rhs, ir, bufs, &block, counter)?;
+            }
+            Expr::Pick { mask, then, other } => {
+                for part in [mask, then, other] {
+                    block = self.emit_fold_prepass(part, ir, bufs, &block, counter)?;
+                }
             }
             Expr::Reduce { op, axis, operand } => {
                 block = self.emit_fold_prepass(operand, ir, bufs, &block, counter)?;
@@ -3475,6 +3492,10 @@ impl LlvmCodeGen {
             Expr::BinaryOp { lhs, rhs, .. } => self
                 .max_shift_stride(lhs)?
                 .max(self.max_shift_stride(rhs)?),
+            Expr::Pick { mask, then, other } => self
+                .max_shift_stride(mask)?
+                .max(self.max_shift_stride(then)?)
+                .max(self.max_shift_stride(other)?),
             // A fold is precomputed into its own buffer before the sweep, so
             // it contributes no reach to the sweep itself.
             // None of these reads a neighbour window: a fold has its own
@@ -3745,6 +3766,9 @@ impl LlvmCodeGen {
                 self.stretched_contiguously(lhs, result_shape, lifts, width, shifted)
                     && self.stretched_contiguously(rhs, result_shape, lifts, width, shifted)
             }
+            Expr::Pick { mask, then, other } => [mask, then, other]
+                .iter()
+                .all(|p| self.stretched_contiguously(p, result_shape, lifts, width, shifted)),
             // Turns keep the sweep scalar on their own; a call is expanded.
             Expr::Rotate { .. }
             | Expr::Reverse { .. }
@@ -3802,6 +3826,9 @@ impl LlvmCodeGen {
                 self.needs_broadcast(lhs, result_shape, lifts)
                     || self.needs_broadcast(rhs, result_shape, lifts)
             }
+            Expr::Pick { mask, then, other } => {
+                [mask, then, other].iter().any(|p| self.needs_broadcast(p, result_shape, lifts))
+            }
         }
     }
 
@@ -3818,6 +3845,34 @@ impl LlvmCodeGen {
     }
 
     // ----------------------------------------------------------- expressions
+
+    /// The flag `ind` of the expression tests: a comparison's truth, or the
+    /// value's being not zero. `◐`'s mask is read the same way. Reading
+    /// a comparison's value first would give its mask, which cannot tell a
+    /// blocked cell from one that passed a zero.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_holds(
+        &self,
+        expr: &Expr,
+        ir: &mut String,
+        bufs: &Buffers,
+        idx: &str,
+        counter: &mut usize,
+        mode: Mode,
+        result_shape: &[usize],
+        lifts: &[usize],
+    ) -> Result<String> {
+        if let Expr::BinaryOp { op, lhs, rhs } = expr {
+            if let Some(predicate) = Self::compare_predicate(op) {
+                let l = self.emit_expr(lhs, ir, bufs, idx, counter, mode, result_shape, lifts)?;
+                let r = self.emit_expr(rhs, ir, bufs, idx, counter, mode, result_shape, lifts)?;
+                let flag = Self::fresh(counter);
+                ir.push_str(&format!("  {flag} = fcmp {predicate} {} {l}, {r}\n", mode.ty()));
+                return Ok(flag);
+            }
+        }
+        self.emit_nonzero(expr, ir, bufs, idx, counter, mode, result_shape, lifts)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_expr(
@@ -3871,29 +3926,26 @@ impl LlvmCodeGen {
                 operand,
             } => {
                 let out = Self::fresh(counter);
-                let flag = if let Expr::BinaryOp { op, lhs, rhs } = &**operand {
-                    match Self::compare_predicate(op) {
-                        Some(predicate) => {
-                            let l = self
-                                .emit_expr(lhs, ir, bufs, idx, counter, mode, result_shape, lifts)?;
-                            let r = self
-                                .emit_expr(rhs, ir, bufs, idx, counter, mode, result_shape, lifts)?;
-                            let flag = Self::fresh(counter);
-                            ir.push_str(&format!(
-                                "  {flag} = fcmp {predicate} {ty} {l}, {r}\n"
-                            ));
-                            flag
-                        }
-                        None => self.emit_nonzero(operand, ir, bufs, idx, counter, mode, result_shape, lifts)?,
-                    }
-                } else {
-                    self.emit_nonzero(operand, ir, bufs, idx, counter, mode, result_shape, lifts)?
-                };
+                let flag = self.emit_holds(operand, ir, bufs, idx, counter, mode, result_shape, lifts)?;
                 ir.push_str(&format!(
                     "  {out} = select {} {flag}, {ty} {}, {ty} {}\n",
                     mode.bool_ty(),
                     mode.splat(1.0),
                     mode.zero()
+                ));
+                Ok(out)
+            }
+
+            // A select, lane by lane: the value chosen is passed on as it
+            // was, so a NaN or an infinity on the other side goes nowhere.
+            Expr::Pick { mask, then, other } => {
+                let flag = self.emit_holds(mask, ir, bufs, idx, counter, mode, result_shape, lifts)?;
+                let t = self.emit_expr(then, ir, bufs, idx, counter, mode, result_shape, lifts)?;
+                let o = self.emit_expr(other, ir, bufs, idx, counter, mode, result_shape, lifts)?;
+                let out = Self::fresh(counter);
+                ir.push_str(&format!(
+                    "  {out} = select {} {flag}, {ty} {t}, {ty} {o}\n",
+                    mode.bool_ty()
                 ));
                 Ok(out)
             }
@@ -5267,6 +5319,7 @@ fn fold_count(expr: &Expr) -> usize {
         | Expr::Take { operand: inner, .. }
         | Expr::Drop { operand: inner, .. } => fold_count(inner),
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => fold_count(lhs) + fold_count(rhs),
+        Expr::Pick { mask, then, other } => fold_count(mask) + fold_count(then) + fold_count(other),
         Expr::Call { args, .. } => args.iter().map(fold_count).sum(),
     }
 }

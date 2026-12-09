@@ -42,9 +42,9 @@
 //! through the folds, the second replays it with their results. A turn —
 //! `⌽ ⍉ ⍴ ↑ ↓` — and `⌷` read their space out of a replay's memory at a
 //! place computed from the cell's coordinates, or from the data. A body of
-//! flows inside `⇒` becomes stages of the round. Not yet: a shift of a
-//! lifted value, a flow with no space in it, and in fixed point the
-//! transcendental functions.
+//! flows inside `⇒` becomes stages of the round. `◐` (a choice) is a
+//! multiplexer. Not yet: a shift of a lifted value, a flow with no space
+//! in it, and in fixed point the transcendental functions.
 
 use crate::ast::*;
 use crate::error::{HarmonyDisruption, Result};
@@ -273,6 +273,11 @@ fn sources(expr: &Expr, shapes: &BTreeMap<String, Vec<usize>>, line: usize) -> R
                 walk(lhs, shapes, line, out, reach)?;
                 walk(rhs, shapes, line, out, reach)?;
             }
+            Expr::Pick { mask, then, other } => {
+                for part in [mask, then, other] {
+                    walk(part, shapes, line, out, reach)?;
+                }
+            }
             Expr::Shift { axis, operand, .. } => {
                 let Expr::Var(name) = &**operand else {
                     return Err(unsupported("a shift of a computed value", line));
@@ -381,6 +386,11 @@ fn usage(expr: &Expr, line: usize, lifts: &mut Vec<usize>, out: &mut BTreeMap<St
             usage(lhs, line, lifts, out)?;
             usage(rhs, line, lifts, out)?;
         }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                usage(part, line, lifts, out)?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -414,6 +424,11 @@ fn turned(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::BinaryOp { lhs, rhs, .. } => {
             turned(lhs, out);
             turned(rhs, out);
+        }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                turned(part, out);
+            }
         }
         _ => {}
     }
@@ -663,6 +678,15 @@ impl Lowering<'_> {
                 let (sym, lhs, rhs) = comparison(operand).unwrap();
                 let (l, r) = (self.lower(lhs)?, self.lower(rhs)?);
                 format!("(({l} {sym} {r}) ? {} : {})", self.numbers.lit(1.0), self.numbers.lit(0.0))
+            }
+            // A multiplexer: the value chosen passes through as it was.
+            Expr::Pick { mask, then, other } => {
+                let holds = match comparison(mask) {
+                    Some((sym, lhs, rhs)) => format!("({} {sym} {})", self.lower(lhs)?, self.lower(rhs)?),
+                    None => format!("({} != {})", self.lower(mask)?, self.numbers.lit(0.0)),
+                };
+                let (t, o) = (self.lower(then)?, self.lower(other)?);
+                format!("({holds} ? {t} : {o})")
             }
             Expr::Builtin { op, operand } => {
                 let x = self.lower(operand)?;
@@ -1554,6 +1578,11 @@ fn hoist_folds(
             lhs: sub(lhs, shapes, streams, stages, made, replays)?,
             rhs: sub(rhs, shapes, streams, stages, made, replays)?,
         },
+        Expr::Pick { mask, then, other } => Expr::Pick {
+            mask: sub(mask, shapes, streams, stages, made, replays)?,
+            then: sub(then, shapes, streams, stages, made, replays)?,
+            other: sub(other, shapes, streams, stages, made, replays)?,
+        },
         Expr::Rotate { by, axis, operand } => Expr::Rotate { by: *by, axis: *axis, operand: sub(operand, shapes, streams, stages, made, replays)? },
         Expr::Reverse { axis, operand } => Expr::Reverse { axis: *axis, operand: sub(operand, shapes, streams, stages, made, replays)? },
         Expr::Reshape { shape, operand } => Expr::Reshape { shape: shape.clone(), operand: sub(operand, shapes, streams, stages, made, replays)? },
@@ -1637,6 +1666,11 @@ fn extract_folds(
             op: op.clone(),
             lhs: sub(lhs, shapes, streams, stages, made, replays)?,
             rhs: sub(rhs, shapes, streams, stages, made, replays)?,
+        },
+        Expr::Pick { mask, then, other } => Expr::Pick {
+            mask: sub(mask, shapes, streams, stages, made, replays)?,
+            then: sub(then, shapes, streams, stages, made, replays)?,
+            other: sub(other, shapes, streams, stages, made, replays)?,
         },
         // Anything else keeps its shape here and is judged by `sources`.
         other => other.clone(),
@@ -1970,6 +2004,11 @@ fn all_spaces(expr: &Expr, out: &mut BTreeSet<String>) {
             all_spaces(lhs, out);
             all_spaces(rhs, out);
         }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                all_spaces(part, out);
+            }
+        }
         Expr::Call { args, .. } => {
             for a in args {
                 all_spaces(a, out);
@@ -1999,6 +2038,7 @@ fn rename(expr: &Expr, f: &dyn Fn(&str) -> String) -> Expr {
         Expr::Take { count, axis, operand } => Expr::Take { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Drop { count, axis, operand } => Expr::Drop { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Gather { index, operand } => Expr::Gather { index: sub(index), operand: sub(operand) },
+        Expr::Pick { mask, then, other } => Expr::Pick { mask: sub(mask), then: sub(then), other: sub(other) },
         other => other.clone(),
     }
 }

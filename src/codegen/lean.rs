@@ -52,6 +52,29 @@ struct Emitter<'a> {
 }
 
 impl Emitter<'_> {
+    /// The proposition `ind` of the expression tests: a comparison's, or the
+    /// value's being not zero. `◐`'s mask is read the same way.
+    fn holds(&self, e: &Expr) -> std::result::Result<String, String> {
+        Ok(match e {
+            Expr::BinaryOp { op, lhs, rhs }
+                if matches!(
+                    op,
+                    BinaryOpKind::Gt | BinaryOpKind::Lt | BinaryOpKind::Gte | BinaryOpKind::Lte | BinaryOpKind::Eq
+                ) =>
+            {
+                let sym = match op {
+                    BinaryOpKind::Gt => ">",
+                    BinaryOpKind::Lt => "<",
+                    BinaryOpKind::Gte => "≥",
+                    BinaryOpKind::Lte => "≤",
+                    _ => "=",
+                };
+                format!("{} {sym} {}", self.expr(lhs)?, self.expr(rhs)?)
+            }
+            other => format!("{} ≠ 0", self.expr(other)?),
+        })
+    }
+
     fn expr(&self, e: &Expr) -> std::result::Result<String, String> {
         Ok(match e {
             Expr::Var(name) => ident(name),
@@ -83,27 +106,13 @@ impl Emitter<'_> {
                     },
                     other => self.expr(other)?,
                 },
-                BuiltinOp::Indicator => match operand.as_ref() {
-                    Expr::BinaryOp { op, lhs, rhs }
-                        if matches!(
-                            op,
-                            BinaryOpKind::Gt | BinaryOpKind::Lt | BinaryOpKind::Gte | BinaryOpKind::Lte | BinaryOpKind::Eq
-                        ) =>
-                    {
-                        let sym = match op {
-                            BinaryOpKind::Gt => ">",
-                            BinaryOpKind::Lt => "<",
-                            BinaryOpKind::Gte => "≥",
-                            BinaryOpKind::Lte => "≤",
-                            _ => "=",
-                        };
-                        format!("(if {} {sym} {} then (1 : Int) else 0)", self.expr(lhs)?, self.expr(rhs)?)
-                    }
-                    other => format!("(if {} ≠ 0 then (1 : Int) else 0)", self.expr(other)?),
-                },
+                BuiltinOp::Indicator => format!("(if {} then (1 : Int) else 0)", self.holds(operand)?),
                 BuiltinOp::Abs => format!("(({}).natAbs : Int)", self.expr(operand)?),
                 other => return Err(format!("`{other:?}`")),
             },
+            Expr::Pick { mask, then, other } => {
+                format!("(if {} then {} else {})", self.holds(mask)?, self.expr(then)?, self.expr(other)?)
+            }
             Expr::Call { name, args } => {
                 if !self.known.contains(name) {
                     return Err(format!("a call of `{name}`, which is not emitted"));

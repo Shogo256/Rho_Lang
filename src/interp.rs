@@ -344,6 +344,24 @@ fn shape_of<S: Numeric>(expr: &Expr, env: &Env<S>, line: usize) -> Result<Option
             }
             None => None,
         },
+        Expr::Pick { mask, then, other } => {
+            let mut shape: Option<Vec<usize>> = None;
+            for part in [mask, then, other] {
+                shape = match (shape, shape_of(part, env, line)?) {
+                    (Some(l), Some(r)) => Some(broadcast_shapes(&l, &r).ok_or_else(|| {
+                        HarmonyDisruption::DimensionErr {
+                            space_a: "one of ◐'s".to_string(),
+                            shape_a: l,
+                            space_b: "another".to_string(),
+                            shape_b: r,
+                            line,
+                        }
+                    })?),
+                    (l, r) => l.or(r),
+                };
+            }
+            shape
+        }
         Expr::BinaryOp { lhs, rhs, .. } => {
             match (shape_of(lhs, env, line)?, shape_of(rhs, env, line)?) {
                 (Some(l), Some(r)) => Some(broadcast_shapes(&l, &r).ok_or_else(|| {
@@ -371,6 +389,29 @@ fn eval<S: Numeric>(expr: &Expr, env: &Env<S>, tau: f64, line: usize) -> Result<
         .map(|i| eval_cell(expr, env, tau, line, &shape, i, &[]))
         .collect::<Result<Vec<S>>>()?;
     Ok(Grid { shape, cells })
+}
+
+/// Whether `ind` of the expression is 1 at this cell: a comparison's truth,
+/// or anything else's being not zero (a NaN is not zero). `◐` asks the
+/// same of its mask.
+fn holds<S: Numeric>(
+    expr: &Expr,
+    env: &Env<S>,
+    tau: f64,
+    line: usize,
+    at_shape: &[usize],
+    index: usize,
+    lifts: &[usize],
+) -> Result<S::Bool> {
+    if let Expr::BinaryOp { op, lhs, rhs } = expr {
+        if let Some(how) = compare_of(op) {
+            let l = eval_cell(lhs, env, tau, line, at_shape, index, lifts)?;
+            let r = eval_cell(rhs, env, tau, line, at_shape, index, lifts)?;
+            return Ok(l.compare(&r, how));
+        }
+    }
+    let value = eval_cell(expr, env, tau, line, at_shape, index, lifts)?;
+    Ok(value.compare(&S::constant(0.0), Compare::Ne))
 }
 
 /// Evaluate one cell of an expression.
@@ -414,17 +455,17 @@ fn eval_cell<S: Numeric>(
             op: BuiltinOp::Indicator,
             operand,
         } => {
-            let one = S::constant(1.0);
-            let zero = S::constant(0.0);
-            if let Expr::BinaryOp { op, lhs, rhs } = &**operand {
-                if let Some(how) = compare_of(op) {
-                    let l = eval_cell(lhs, env, tau, line, at_shape, index, lifts)?;
-                    let r = eval_cell(rhs, env, tau, line, at_shape, index, lifts)?;
-                    return Ok(S::select(&l.compare(&r, how), &one, &zero));
-                }
-            }
-            let value = eval_cell(operand, env, tau, line, at_shape, index, lifts)?;
-            Ok(S::select(&value.compare(&zero, Compare::Eq), &zero, &one))
+            let holds = holds(operand, env, tau, line, at_shape, index, lifts)?;
+            Ok(S::select(&holds, &S::constant(1.0), &S::constant(0.0)))
+        }
+
+        // The value chosen passes through untouched: the other is evaluated
+        // and dropped, so whatever it holds goes nowhere.
+        Expr::Pick { mask, then, other } => {
+            let holds = holds(mask, env, tau, line, at_shape, index, lifts)?;
+            let then = eval_cell(then, env, tau, line, at_shape, index, lifts)?;
+            let other = eval_cell(other, env, tau, line, at_shape, index, lifts)?;
+            Ok(S::select(&holds, &then, &other))
         }
 
         Expr::Builtin { op, operand } => {

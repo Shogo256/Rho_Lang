@@ -58,6 +58,7 @@ fn public(expr: &Expr, known: &BTreeSet<String>) -> bool {
         Expr::BinaryOp { lhs, rhs, .. } | Expr::Gather { index: lhs, operand: rhs } => {
             public(lhs, known) && public(rhs, known)
         }
+        Expr::Pick { mask, then, other } => [mask, then, other].iter().all(|p| public(p, known)),
         Expr::Call { args, .. } => args.iter().all(|a| public(a, known)),
     }
 }
@@ -114,6 +115,13 @@ fn breaches(expr: &Expr, known: &BTreeSet<String>, line: usize, out: &mut Vec<Br
         | Expr::Transpose { operand: inner, .. }
         | Expr::Take { operand: inner, .. }
         | Expr::Drop { operand: inner, .. } => breaches(inner, known, line, out),
+        // A choice is a select, as a comparison's mask is: both values are
+        // computed whichever is taken.
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                breaches(part, known, line, out);
+            }
+        }
         Expr::Call { args, .. } => {
             for a in args {
                 breaches(a, known, line, out);

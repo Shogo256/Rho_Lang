@@ -362,6 +362,35 @@ fn expression(
             format!("({name} {})", expression(rng, depth - 1, spaces, want))
         }
 
+        // A choice: its mask a comparison, whose truth it takes, or any
+        // value, tested for not being zero; one side as often as not a
+        // quotient or a log, so an infinity or a NaN is what is not chosen.
+        _ if rng.below(6) == 0 => {
+            let mask = match rng.below(3) {
+                // Bracketed, as every argument of a call is: an expression
+                // the generator leaves bare (a gather) would split.
+                0 => format!("({})", expression(rng, depth - 1, spaces, want)),
+                _ => format!(
+                    "({} {} {})",
+                    expression(rng, depth - 1, spaces, want),
+                    [">", "<", ">=", "<=", "=="][rng.below(5)],
+                    expression(rng, depth - 1, spaces, want)
+                ),
+            };
+            let side = |rng: &mut Rng| match rng.below(4) {
+                0 => format!("(1.0 / {})", expression(rng, depth - 1, spaces, want)),
+                1 => format!("(log {})", expression(rng, depth - 1, spaces, want)),
+                _ => format!("({})", expression(rng, depth - 1, spaces, want)),
+            };
+            let (then, other) = (side(rng), side(rng));
+            if !matching.is_empty()
+                && ![&mask, &then, &other].iter().any(|e| spaces.iter().any(|(n, _)| e.contains(n.as_str())))
+            {
+                return format!("(◐ {mask} {} {other})", matching[rng.below(matching.len())].0);
+            }
+            format!("(◐ {mask} {then} {other})")
+        }
+
         _ => {
             let op = ["+", "-", "×", "/", ">", "<", "⌈", "⌊", "|"][rng.below(9)];
             let lhs = expression(rng, depth - 1, spaces, want);
@@ -983,7 +1012,7 @@ fn main() {
     let mut refused = 0usize;
     let mut unsound = 0usize;
     let mut lifting = 0usize;
-    let (mut walking, mut grading) = (0usize, 0usize);
+    let (mut walking, mut grading, mut picking) = (0usize, 0usize, 0usize);
     let (mut habits_refused, mut habits_restored, mut habits_lost) = (0usize, 0usize, 0usize);
     // The JAX leg: every program compared is also run as the JAX module and
     // held to the interpreter, within rounding (XLA orders some folds its own
@@ -1292,6 +1321,9 @@ fn main() {
         if source.contains('⍋') || source.contains('⍒') {
             grading += 1;
         }
+        if source.contains('◐') {
+            picking += 1;
+        }
         if jax_leg {
             let feed: Vec<Vec<f64>> = jax_inputs(&block)
                 .iter()
@@ -1344,7 +1376,7 @@ fn main() {
     println!(
         "seed {seed}: compared {compared} ({two_inputs} with two inputs, {iterating} iterating, \
          {stepping} through a function, \
-         {lifting} stretching through a lift, {walking} walking, {grading} grading), skipped {skipped}, refused by the interpreter \
+         {lifting} stretching through a lift, {walking} walking, {grading} grading, {picking} picking), skipped {skipped}, refused by the interpreter \
          alone {refused}, mismatches {mismatches}, f32 mismatches {narrow_mismatches}, \
          claims checked {claims_checked} ({proofs_checked} proved constraints, \
          {derived_unproved} of {derived} derived ones left open), unsound {unsound}"

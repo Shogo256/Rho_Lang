@@ -119,6 +119,18 @@ impl Emitter {
                 let (l, r) = (self.lower(lhs, line, shapes)?, self.lower(rhs, line, shapes)?);
                 format!("jnp.where({l} {sym} {r}, _c(1.0), _c(0.0))")
             }
+            // `◐`'s mask is read as `ind` reads it; the value chosen
+            // passes through `jnp.where` untouched.
+            Expr::Pick { mask, then, other } => {
+                let holds = match comparison(mask) {
+                    Some((sym, lhs, rhs)) => {
+                        format!("({} {sym} {})", self.lower(lhs, line, shapes)?, self.lower(rhs, line, shapes)?)
+                    }
+                    None => format!("({} != 0)", self.lower(mask, line, shapes)?),
+                };
+                let (t, o) = (self.lower(then, line, shapes)?, self.lower(other, line, shapes)?);
+                format!("jnp.where({holds}, {t}, {o})")
+            }
             Expr::Builtin { op, operand } => {
                 let x = self.lower(operand, line, shapes)?;
                 match op {

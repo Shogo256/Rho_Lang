@@ -571,6 +571,10 @@ fn test_vector_and_scalar_lowering_agree() {
             "v_mask",
             "(INPUT > 0.5) → A\n        ((A ^ 2) + 1.0) → OUTPUT\n        OUTPUT → =",
         ),
+        (
+            "v_pick",
+            "(◐ (INPUT > 0.5) (1.0 / INPUT) (◐ INPUT (▷INPUT) (0.0 - INPUT))) → OUTPUT\n        OUTPUT → =",
+        ),
     ];
     let shapes: [&[usize]; 4] = [&[8, 1], &[33, 1], &[5, 7], &[16, 16]];
 
@@ -4403,12 +4407,15 @@ fn test_the_jax_module_gives_the_interpreters_cells() {
     // differ in the last place, which a cancelled cell magnifies against
     // itself (the mixed case: one ulp of 1.0 on a cell near 0.003).
     let small: Vec<f64> = (0..48).map(|i| (i % 3) as f64).collect();
-    let cases: [(&str, &str, Spaces, Option<usize>, u64); 14] = [
+    let cases: [(&str, &str, Spaces, Option<usize>, u64); 15] = [
         // A grade over ties (a floor) and NaNs (a root of a negative), both
         // ways and along both axes: positions, so exact.
         ("grade", "{\n    INPUT:◯ □ 6 8\n    (sqrt (⌊ INPUT)) → R\n    ((⍋1R) + (10.0 × (⍒0R))) → =\n}", vec![("INPUT", vec![6, 8], grid.clone())], None, 0),
         // A walk as a scan: a carried row and a kept history.
         ("walk", "{\n    INPUT:◯ □ 6 8\n    (◇+0 INPUT) → C\n    ⍀0 INPUT → X {\n        ((C × 0.5) + (X × X)) → C\n        (C - X) → K\n    }\n    (K + (□0 C)) → =\n}", vec![("INPUT", vec![6, 8], grid.clone())], None, 0),
+        // `◐` passes the value it chooses untouched: an infinity (1/0)
+        // and a NaN (a root of a negative) sit on the side not chosen.
+        ("pick", "{\n    INPUT:◯ □ 6 8\n    ((◐ INPUT (1.0 / INPUT) 3.0) + (◐ (INPUT < 0.5) 4.0 (sqrt (INPUT - 0.5)))) → =\n}", vec![("INPUT", vec![6, 8], small.clone())], None, 0),
         // `ind` of a comparison is its truth, also where the left side is 0.
         ("truth", "{\n    INPUT:◯ □ 6 8\n    ((ind (INPUT < 1.0)) + (ind (INPUT <= 0.0)) + (ind (INPUT == 0.0)) + (ind (INPUT >= 0.0)) + (ind (INPUT > 1.0))) → =\n}", vec![("INPUT", vec![6, 8], small.clone())], None, 0),
         ("stencil", "{\n    INPUT:◯ □ 6 8\n    ((▷0INPUT + ▽0INPUT + ▷1INPUT + ▽1INPUT) / 4.0) → M\n    (((M - INPUT) ^ 2) + (M > 0.25) + ((⍳1 INPUT) ⌈ (3.0 | (⍳0 INPUT))) + (⌊((?INPUT) × 4.0)) + (abs M) + (ind (M < INPUT))) → =\n}", vec![("INPUT", vec![6, 8], grid.clone())], None, 0),
@@ -6323,6 +6330,119 @@ fn test_a_shift_reads_a_space_larger_than_the_grid() {
 }
 
 
+/// `◐ C A B` passes the value it chooses untouched, so an infinity or a
+/// NaN on the side not chosen goes nowhere — where the arithmetic choice
+/// `(C × A) + ((1 - C) × B)` turns both into NaN. Its mask is read as `ind`
+/// reads it: a comparison's truth, also where the left side is zero, and
+/// otherwise not zero, which a NaN is not. The three stretch as two
+/// operands do.
+#[test]
+fn test_the_choice_passes_its_value_untouched() {
+    let source = r#"{
+        INPUT:◯ □ 8
+        (1.0 / INPUT) → R
+        (◐ (INPUT >= 0.0) R (log INPUT)) → A
+        (◐ INPUT 5.0 (0.0 - R)) → B
+        ((ind (A == A)) + (10.0 × (◐ (INPUT == 0.0) A B))) → =
+    }"#;
+    let input = vec![2.0, 0.0, -0.0, -4.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.5];
+    // A: 1/x where x >= 0 (both zeros give ±inf), log x elsewhere (NaN for
+    // a negative, and for NaN, which is not >= 0).
+    // B: 5 where x is not zero (NaN included), -(1/x) at the zeros.
+    let a: Vec<f64> = input.iter().map(|x| if *x >= 0.0 { 1.0 / x } else { x.ln() }).collect();
+    let b: Vec<f64> = input.iter().map(|x| if *x != 0.0 { 5.0 } else { -(1.0 / x) }).collect();
+    let expected: Vec<f64> = (0..8)
+        .map(|i| {
+            let picked = if input[i] == 0.0 { a[i] } else { b[i] };
+            f64::from(u8::from(a[i] == a[i])) + 10.0 * picked
+        })
+        .collect();
+    assert_eq!(expected[1], 1.0 + 10.0 * f64::INFINITY);
+    assert_eq!(expected[2], 1.0 + 10.0 * f64::NEG_INFINITY);
+    let block = parse_rho_program(source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![8], input.clone()));
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells), bits(&expected));
+    assert_eq!(bits(&run_kernel("pick_untouched", source, &input)), bits(&expected));
+    let narrow: Vec<f64> = expected.iter().map(|v| *v as f32 as f64).collect();
+    let got32 = run_at("pick_untouched_f32", source, &input, Precision::F32);
+    assert_eq!(got32.len(), 8);
+    for (g, n) in got32.iter().zip(&narrow) {
+        assert!(g.to_bits() == n.to_bits() || (g.is_nan() && n.is_nan()), "{got32:?} vs {narrow:?}");
+    }
+
+    // The arithmetic choice it replaces loses the chosen value to the other.
+    let arithmetic = r#"{
+        INPUT:◯ □ 8
+        (ind (INPUT > 0.0)) → C
+        ((C × INPUT) + ((1.0 - C) × (1.0 / INPUT))) → =
+    }"#;
+    let out = run_kernel("pick_arithmetic", arithmetic, &input);
+    // At -inf the choice is 1/-inf = -0, but 0 × -inf is NaN.
+    assert!(out[5].is_nan(), "{out:?}");
+    let picked = run_kernel(
+        "pick_instead",
+        "{\n    INPUT:◯ □ 8\n    (◐ (INPUT > 0.0) INPUT (1.0 / INPUT)) → =\n}",
+        &input,
+    );
+    assert_eq!(picked[5].to_bits(), (-0.0f64).to_bits(), "{picked:?}");
+
+    // Stretched: a column mask against a row of values and a grid.
+    let source = r#"{
+        INPUT:◯ □ 3 4
+        ROW:◯ □ 1 4
+        COL:◯ □ 3 1
+        (◐ (COL > 0.0) ROW INPUT) → =
+    }"#;
+    let grid: Vec<f64> = (0..12).map(|i| i as f64).collect();
+    let row = vec![-1.0, -2.0, -3.0, -4.0];
+    let col = vec![1.0, 0.0, 1.0];
+    let out = run_spaces(
+        "pick_stretched",
+        source,
+        &[("INPUT", grid.clone()), ("ROW", row.clone()), ("COL", col.clone()), ("OUTPUT", vec![0.0; 12])],
+    );
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![3, 4], grid));
+    env.insert("ROW".to_string(), Grid::from(vec![1, 4], row));
+    env.insert("COL".to_string(), Grid::from(vec![3, 1], col));
+    let block = parse_rho_program(source).unwrap();
+    let meant = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert_eq!(meant, vec![-1.0, -2.0, -3.0, -4.0, 4.0, 5.0, 6.0, 7.0, -1.0, -2.0, -3.0, -4.0]);
+    assert_eq!(out["OUTPUT"], meant);
+
+    // What it refuses, with the line.
+    for (bad, needle) in [
+        ("{\n    INPUT:◯ □ 4\n    (◐ INPUT 1.0) → =\n}", "takes 3 arguments"),
+        ("{\n    INPUT:◯ □ 4\n    (◐ INPUT 1.0 2.0 3.0) → =\n}", "takes 3 arguments"),
+        ("{\n    INPUT:◯ □ 4\n    ROW:◯ □ 3\n    (◐ INPUT ROW 0.0) → =\n}", ""),
+    ] {
+        let err = parse_rho_program(bad).map(|_| ()).expect_err(bad);
+        let text = format!("{err}");
+        assert!(text.contains(needle), "{bad}: {text}");
+    }
+
+    // A glyph is no name: a program's own `pick` — a function, a parameter,
+    // a space — means what it meant before the choice was added.
+    let mut env: Env = Env::new();
+    env.insert("INPUT".to_string(), Grid::from(vec![4], vec![1.0, -2.0, 0.0, 3.5]));
+    for named in [
+        "pick:{ A B C ((A × 2.0) + (B × C)) }\n{\n    INPUT:◯ □ 4\n    (pick INPUT 1.0 1.0) → =\n}",
+        "twice:{ pick (pick × 2.0) }\n{\n    INPUT:◯ □ 4\n    ((twice INPUT) + 1.0) → =\n}",
+        "{\n    INPUT:◯ □ 4\n    (INPUT × 2.0) → pick\n    (pick + 1.0) → =\n}",
+    ] {
+        let block = parse_rho_program(named).unwrap_or_else(|e| panic!("{named}: {e}"));
+        assert_eq!(interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells, vec![3.0, -3.0, 1.0, 8.0], "{named}");
+    }
+
+    // `<?>` is `◐`, in every place it can stand.
+    let ascii = "{\n    INPUT:◯ □ 8\n    (<?> (INPUT > 0.0) INPUT (1.0 / INPUT)) -> =\n}";
+    let glyph = "{\n    INPUT:◯ □ 8\n    (◐ (INPUT > 0.0) INPUT (1.0 / INPUT)) → =\n}";
+    assert_eq!(parse_rho_program(ascii).unwrap().statements, parse_rho_program(glyph).unwrap().statements);
+
+}
+
 /// The order a grade gives: stable, -0 equal to +0, a NaN after every
 /// number whichever way the grade runs.
 #[test]
@@ -6437,64 +6557,95 @@ fn test_a_walk_carries_the_state_of_a_change_detector() {
         })
         .collect();
 
-    // The detector, as tsdetect has it.
-    let (mut mean, mut var, mut up, mut down, mut seen, mut alarm) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64, false);
-    let mut flags = Vec::new();
-    for &x in &xs {
-        if seen == 0 {
-            mean = x;
-            seen = 1;
-        } else {
-            let alpha = 1.0 / ((seen.min(255)) as f64 + 1.0);
-            let d = x - mean;
-            let sigma = var.sqrt();
-            let slack = 0.5 * sigma;
-            up = (up + d - slack).max(0.0).min(16.0 * sigma);
-            down = (down - d - slack).max(0.0).min(16.0 * sigma);
-            alarm = if alarm {
-                !(up < sigma && down < sigma)
+    // The detector, as tsdetect has it: the state is (mean, var, up, down,
+    // seen, alarm), and the flags are the alarm after each sample.
+    type State = (f64, f64, f64, f64, u64, bool);
+    let detect = |xs: &[f64], start: State| -> (Vec<f64>, State) {
+        let (mut mean, mut var, mut up, mut down, mut seen, mut alarm) = start;
+        let mut flags = Vec::new();
+        for &x in xs {
+            if seen == 0 {
+                mean = x;
+                seen = 1;
             } else {
-                seen >= 256 && (up > 8.0 * sigma || down > 8.0 * sigma)
-            };
-            if !alarm {
-                mean += alpha * d;
-                var = (1.0 - alpha) * (var + alpha * d * d);
+                let alpha = 1.0 / ((seen.min(255)) as f64 + 1.0);
+                let d = x - mean;
+                let sigma = var.sqrt();
+                let slack = 0.5 * sigma;
+                up = (up + d - slack).max(0.0).min(16.0 * sigma);
+                down = (down - d - slack).max(0.0).min(16.0 * sigma);
+                alarm = if alarm {
+                    !(up < sigma && down < sigma)
+                } else {
+                    seen >= 256 && (up > 8.0 * sigma || down > 8.0 * sigma)
+                };
+                if !alarm {
+                    mean += alpha * d;
+                    var = (1.0 - alpha) * (var + alpha * d * d);
+                }
+                seen += 1;
             }
-            seen += 1;
+            flags.push(if alarm { 1.0 } else { 0.0 });
         }
-        flags.push(if alarm { 1.0 } else { 0.0 });
-    }
+        (flags, (mean, var, up, down, seen, alarm))
+    };
+
+    // The kernel and the interpreter from a state, each held to Rust: the
+    // flags and every part of the state they hand on.
+    let check = |label: &str, xs: &[f64], start: State| -> State {
+        let (flags, end) = detect(xs, start);
+        let (mean, var, up, down, seen, alarm) = start;
+        let given = [
+            ("MEAN0", mean),
+            ("VAR0", var),
+            ("UP0", up),
+            ("DOWN0", down),
+            ("SEEN0", seen as f64),
+            ("ALARM0", f64::from(u8::from(alarm))),
+        ];
+        let mut supplied: Vec<(&str, Vec<f64>)> = vec![("XS", xs.to_vec()), ("OUTPUT", vec![0.0; n])];
+        supplied.extend(given.iter().map(|(q, v)| (*q, vec![*v])));
+        for q in ["MEAN", "VAR", "UP", "DOWN", "SEEN", "ALARM"] {
+            supplied.push((q, vec![0.0]));
+        }
+        let out = run_spaces(&format!("cusum_{label}"), &source, &supplied);
+        let wanted = [
+            ("MEAN", end.0),
+            ("VAR", end.1),
+            ("UP", end.2),
+            ("DOWN", end.3),
+            ("SEEN", end.4 as f64),
+            ("ALARM", f64::from(u8::from(end.5))),
+        ];
+        assert_eq!(out["OUTPUT"], flags, "{label}");
+        for (q, v) in wanted {
+            assert_eq!(out[q], vec![v], "{label}: {q}");
+        }
+
+        let block = parse_rho_program(&source).unwrap();
+        let mut env: Env = Env::new();
+        env.insert("XS".to_string(), Grid::from(vec![n, 1], xs.to_vec()));
+        for (q, v) in given {
+            env.insert(q.to_string(), Grid::from(vec![1], vec![v]));
+        }
+        let interpreted = interpret(&block, &env, 0.0).unwrap();
+        assert_eq!(interpreted["OUTPUT"].cells, flags, "{label}");
+        for (q, v) in wanted {
+            assert_eq!(interpreted[q].cells, vec![v], "{label}: {q}");
+        }
+        end
+    };
+
+    let fresh: State = (0.0, 0.0, 0.0, 0.0, 0, false);
+    let (flags, _) = detect(&xs, fresh);
     assert!(flags.contains(&1.0), "the shift should raise the alarm");
-
-    let zero = vec![0.0];
-    let supplied = [
-        ("XS", xs.clone()),
-        ("MEAN0", zero.clone()),
-        ("VAR0", zero.clone()),
-        ("UP0", zero.clone()),
-        ("DOWN0", zero.clone()),
-        ("SEEN0", zero.clone()),
-        ("ALARM0", zero.clone()),
-        ("OUTPUT", vec![0.0; n]),
-        ("MEAN", zero.clone()),
-        ("VAR", zero.clone()),
-        ("SEEN", zero.clone()),
-    ];
-    let out = run_spaces("cusum", &source, &supplied);
-    assert_eq!(out["OUTPUT"], flags);
-    assert_eq!(out["MEAN"], vec![mean]);
-    assert_eq!(out["VAR"], vec![var]);
-    assert_eq!(out["SEEN"], vec![seen as f64]);
-
-    let block = parse_rho_program(&source).unwrap();
-    let mut env: Env = Env::new();
-    env.insert("XS".to_string(), Grid::from(vec![n, 1], xs));
-    for q in ["MEAN0", "VAR0", "UP0", "DOWN0", "SEEN0", "ALARM0"] {
-        env.insert(q.to_string(), Grid::from(vec![1], zero.clone()));
-    }
-    let interpreted = interpret(&block, &env, 0.0).unwrap();
-    assert_eq!(interpreted["OUTPUT"].cells, flags);
-    assert_eq!(interpreted["MEAN"].cells, vec![mean]);
+    let end = check("fresh", &xs, fresh);
+    // A state nobody has fed yet but that is not zero: the first sample
+    // sets the mean alone, and the rest stands until the second.
+    check("stale", &xs, (7.0, 4.0, 3.0, 2.0, 0, true));
+    // The next block, from where the first left off.
+    let next: Vec<f64> = xs.iter().rev().map(|x| x * 0.5).collect();
+    check("handed_on", &next, end);
 }
 
 /// A walk along the inner axis of a grid: each item is a column, a carried

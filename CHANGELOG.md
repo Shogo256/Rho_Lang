@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+A choice. `◐ C A B` (ASCII `<?> C A B`) is A's cell where C holds and B's
+where it does not, the chosen value passed through untouched, so an infinity
+or a NaN on the side not taken goes nowhere; `(C × A) + ((1 - C) × B)`
+turned it into a NaN. C is read as `ind` reads it: a comparison written
+there is its truth, any other value holds where it is not zero, a NaN
+included. The three stretch against each other as two operands do. The
+kernel makes it a `select`, lane by lane; the JAX module `jnp.where`; the
+circuit a multiplexer; the `!` analysis takes the hull of the two.
+
+Why a glyph, and why written as a call. A name would have taken one from
+programs: a program's own `pick` would have been refused, or, had the
+program's definition been allowed to win, a `pick` of three parameters would
+have been called where the choice was meant, with no error and a different
+result. A glyph is no name, so nothing a program defined changes meaning.
+The other words of the language (`exp log sqrt sin cos abs ind`) are each a
+function of one number; a choice is an operation on the program's
+structure, as the glyphs are. `◐` is from the geometric shapes ρ's glyphs
+come from, and is no primitive of Dyalog APL or BQN (checked against BQN's
+primitive table and keymap and Dyalog's language-bar symbol table; the body
+of Dyalog's Glyphs page was not read). The other free shapes of the block
+are squares or triangles that read as ρ's own `□ △ ▷ ▽`, or circles no
+further from BQN's `◶`. The operators of ρ take two values and a choice
+takes three, so `◐` is written as a call is — its arguments after it, names,
+numbers or bracketed expressions — and binds as a prefix call does. It is
+the first glyph written that way, and a decision: an operation that takes
+more than two values is a glyph in the call's form, not a new kind of
+syntax. `<?>` meant nothing before, since `?` is a prefix roll and no `>`
+can follow it.
+
+`⌷` was considered and does not serve. With no catenation the two values
+have to be laid side by side by hand, and keeping -0 then takes two changes
+of sign; it does not stretch; it is a gather, a read the data places, where
+a choice is a select; and `--constant-time` refuses a `⌷` at positions
+computed from a secret, which a select is not.
+
+examples/cusum.rho chooses with `◐`, and its test now also starts from a
+state that is not zero and hands a block's state on to the next, which
+caught a version of the example whose first sample did not reset the state.
+The differential test makes a choice in about one program in three, one
+side a quotient or a log as often as not.
+
 A faster grade. The runtime's radix sort moves each key with its position,
 eleven bits at a time, with every digit's counts from one read of the line:
 a million random doubles grade in 56 ms on an i7-8550U, from 70 (`qsort` of

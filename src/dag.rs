@@ -248,6 +248,11 @@ fn extract_dependencies(expr: &Expr) -> Vec<String> {
             deps.extend(extract_dependencies(lhs));
             deps.extend(extract_dependencies(rhs));
         }
+        Expr::Pick { mask, then, other } => {
+            for part in [mask, then, other] {
+                deps.extend(extract_dependencies(part));
+            }
+        }
         Expr::Call { args, .. } => {
             for arg in args {
                 deps.extend(extract_dependencies(arg));

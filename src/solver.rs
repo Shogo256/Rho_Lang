@@ -438,6 +438,8 @@ pub fn eval_interval(sym: &Sym) -> Interval {
             };
             rounded(within)
         }
+        // One of the two, so somewhere in the range of both.
+        Sym::Either(a, b) => Interval::hull(eval_interval(a), eval_interval(b)),
         // Some other cell of the same space: the space's range.
         Sym::Elsewhere { inner, .. } => eval_interval(inner),
         // A boundary cell contributes 0; an interior one contributes its value.

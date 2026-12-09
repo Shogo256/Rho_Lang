@@ -42,9 +42,16 @@
 //! through the folds, the second replays it with their results. A turn —
 //! `⌽ ⍉ ⍴ ↑ ↓` — and `⌷` read their space out of a replay's memory at a
 //! place computed from the cell's coordinates, or from the data. A body of
-//! flows inside `⇒` becomes stages of the round. `◐` (a choice) is a
-//! multiplexer. Not yet: a shift of a lifted value, a flow with no space
-//! in it, and in fixed point the transcendental functions.
+//! flows inside `⇒` becomes stages of the round. `◐` (a choice) is a multiplexer.
+//! A grade is a stage of its own whose replay ranks each line between the
+//! capture and the read-out, one comparison a clock, and streams the
+//! positions. A walk (`⍀`) is a loop of one round per item: the item, the
+//! carried spaces and what the body reads from outside stream through the
+//! body's stages, what the body leaves in a carried space is written into
+//! its other buffer, and a kept space's cells into its history; after the
+//! last item the carried spaces and the histories stream out. Not yet: a
+//! shift of a lifted value, a flow with no space in it, and in fixed point
+//! the transcendental functions.
 
 use crate::ast::*;
 use crate::error::{HarmonyDisruption, Result};
@@ -210,6 +217,29 @@ struct Replay {
     round_reset: Option<String>,
     /// Origins made inside the loop, whose captures restart every round.
     per_round: BTreeSet<Origin>,
+    /// For a grade's stage: the one main source is ranked, line by line,
+    /// between its capture and the read-out, and the positions are what is
+    /// read out.
+    sort: Option<Sort>,
+}
+
+/// A grade's lines: `outer` of them before the axis, `extent` cells along
+/// it, `inner` between two neighbours on it.
+#[derive(Clone, Copy, Debug)]
+struct Sort {
+    outer: usize,
+    extent: usize,
+    inner: usize,
+    down: bool,
+}
+
+impl Replay {
+    /// Clocks from the first capture to the last cell read out: the
+    /// capture, the read-out, and a sort's ranking, `extent` clocks for
+    /// every cell.
+    fn clocks(&self) -> usize {
+        2 * self.cells + 8 + self.sort.map_or(0, |s| self.cells * s.extent)
+    }
 }
 
 /// A `⇒`: which stage updates, what it reads, and where the result goes.
@@ -224,6 +254,55 @@ struct Loop {
     update: usize,
     cap: usize,
     tau: f64,
+}
+
+/// A `⍀`: a loop of exactly as many rounds as the walk has items. A round
+/// streams the item, the carried spaces and what the body reads from
+/// outside through the body's stages; what the body leaves in a carried
+/// space is written into its other buffer, and a kept space's cells into
+/// its history at the item's place. After the last item the carried
+/// spaces and the histories stream out.
+struct Walk {
+    id: usize,
+    items: usize,
+    /// The walked space: its stream, shape and axis.
+    source: (String, Stream, Vec<usize>, usize),
+    item_cells: usize,
+    /// The shapes the round streams come in, each with its own valid.
+    groups: Vec<Vec<usize>>,
+    /// Carried spaces: name, the stream its first value comes on, cells,
+    /// group, and the stream the body leaves its value on.
+    carried: Vec<Carried>,
+    /// Spaces from outside the walk the body reads: name, stream, cells, group.
+    outside: Vec<(String, Stream, usize, usize)>,
+    /// Kept spaces: the history's name, the value's shape, and the stream
+    /// the body leaves each item's value on.
+    kept: Vec<(String, Vec<usize>, (String, String))>,
+    /// The body's stages, `first_stage..end_stage`.
+    first_stage: usize,
+    end_stage: usize,
+}
+
+/// A walk's carried space: name, the stream its first value comes on,
+/// cells, group, and the (value, valid) the body leaves its value on.
+type Carried = (String, Stream, usize, usize, (String, String));
+
+impl Walk {
+    fn group_cells(&self, g: usize) -> usize {
+        self.groups[g].iter().product::<usize>().max(1)
+    }
+
+    /// Clocks a round streams for: the largest group.
+    fn round_cells(&self) -> usize {
+        (0..self.groups.len()).map(|g| self.group_cells(g)).max().unwrap_or(1)
+    }
+
+    /// Cells the walk streams out after its last item.
+    fn out_cells(&self) -> usize {
+        let carried = self.carried.iter().map(|c| c.2);
+        let kept = self.kept.iter().map(|(_, shape, _)| shape.iter().product::<usize>().max(1) * self.items);
+        carried.chain(kept).max().unwrap_or(1)
+    }
 }
 
 /// Where a stream's timing comes from: the dense inputs of one shape, or
@@ -301,7 +380,13 @@ fn sources(expr: &Expr, shapes: &BTreeMap<String, Vec<usize>>, line: usize) -> R
             // A fold or scan was made a stage of its own before this walk;
             // only its name is left in the expression.
             Expr::Reduce { .. } | Expr::Scan { .. } => return Err(unsupported("a fold inside a fold's own line", line)),
-            Expr::Grade { .. } => return Err(unsupported("a grade (`⍋` `⍒`), which sorts", line)),
+            // A grade was made a stage of its own, which reads its space.
+            Expr::Grade { operand, .. } => {
+                let Expr::Var(name) = &**operand else {
+                    return Err(unsupported("a grade of a computed value", line));
+                };
+                out.insert(name.clone());
+            }
             // A lift reads its space at a mapped place; the place is the
             // stage's business (see `usage`), the space is a source.
             Expr::Lift { operand, .. } => walk(operand, shapes, line, out, reach)?,
@@ -779,6 +864,8 @@ impl Lowering<'_> {
                     BinaryOpKind::Residue => format!("rho_residue({l}, {r})"),
                 }
             }
+            // A grade's own stage: its replay reads the positions out.
+            Expr::Grade { operand, .. } if matches!(**operand, Expr::Var(_)) => self.lower(operand)?,
             other => {
                 let (_, _) = sources(other, self.shapes, self.line)?;
                 return Err(unsupported("this expression", self.line));
@@ -954,12 +1041,177 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
     let mut replays: Vec<Replay> = Vec::new();
     let mut written: BTreeSet<String> = BTreeSet::new();
     let mut folds_made = 0usize;
+    let mut walks: Vec<Walk> = Vec::new();
 
     for (index, stmt) in block.statements.iter().enumerate() {
         let line = block.line_of(index);
         match stmt {
             Statement::SpaceDef(_) | Statement::Constraint(_) | Statement::AuditTrace(_) | Statement::ExtBind(_) => {}
-            Statement::Walk { .. } => return Err(unsupported("a walk (`⍀`), which carries a value from item to item", line)),
+            Statement::Walk { source, axis, item, body, lines: body_lines, kept } => {
+                let k = walks.len();
+                let source_shape = shapes.get(source).cloned().ok_or_else(|| HarmonyDisruption::SpaceErr {
+                    space_name: source.clone(),
+                    line,
+                })?;
+                let (a, items) = walk_axis(&source_shape, *axis).ok_or_else(|| unsupported("a walk along an axis past the shape", line))?;
+                let item_shape = walk_item_shape(&source_shape, a);
+                let source_stream = streams.get(source).cloned().ok_or_else(|| HarmonyDisruption::SpaceErr {
+                    space_name: source.clone(),
+                    line,
+                })?;
+                let flows: Vec<(&Expr, &String, usize)> = body
+                    .iter()
+                    .zip(body_lines)
+                    .filter_map(|(stmt, l)| match stmt {
+                        Statement::Flow { src, target: FlowTarget::Var(t) } => Some((src, t, *l)),
+                        _ => None,
+                    })
+                    .collect();
+                // Carried: written by the body, there before it. Outside:
+                // read by the body and written nowhere in it.
+                let mut carried_names: Vec<String> = Vec::new();
+                for (_, t, _) in &flows {
+                    if !t.ends_with(WALK_STEP) && !carried_names.contains(t) {
+                        carried_names.push((*t).clone());
+                    }
+                }
+                let mut read: BTreeSet<String> = BTreeSet::new();
+                for (e, _, _) in &flows {
+                    all_spaces(e, &mut read);
+                }
+                let outside_names: Vec<String> = read
+                    .into_iter()
+                    .filter(|n| n != item && !n.ends_with(WALK_STEP) && !carried_names.contains(n))
+                    .collect();
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                let mut group_of = |shape: &Vec<usize>| -> usize {
+                    match groups.iter().position(|g| g == shape) {
+                        Some(g) => g,
+                        None => {
+                            groups.push(shape.clone());
+                            groups.len() - 1
+                        }
+                    }
+                };
+                let item_group = group_of(&item_shape);
+                let round_stream = |value: String, g: usize, shape: &Vec<usize>| Stream {
+                    value,
+                    valid: format!("wv{k}_{g}"),
+                    latency: 1,
+                    origin: Origin(format!("walk{k}g{g}")),
+                    cells: shape.iter().product::<usize>().max(1),
+                };
+                let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+                let alias = format!("{item}⟳wi{k}");
+                streams.insert(alias.clone(), round_stream(format!("wr{k}_item"), item_group, &item_shape));
+                shapes.insert(alias.clone(), item_shape.clone());
+                renamed.insert(item.clone(), alias);
+                let mut carried: Vec<(String, Stream, usize, usize)> = Vec::new();
+                for c in &carried_names {
+                    let stream = streams.get(c).cloned().ok_or_else(|| HarmonyDisruption::SpaceErr { space_name: c.clone(), line })?;
+                    let shape = shapes[c].clone();
+                    let g = group_of(&shape);
+                    let alias = format!("{c}⟳wc{k}");
+                    streams.insert(alias.clone(), round_stream(format!("wr{k}_c_{}", ident(c)), g, &shape));
+                    shapes.insert(alias.clone(), shape.clone());
+                    renamed.insert(c.clone(), alias);
+                    carried.push((c.clone(), stream, shape.iter().product::<usize>().max(1), g));
+                }
+                let mut outside: Vec<(String, Stream, usize, usize)> = Vec::new();
+                for o in &outside_names {
+                    let stream = streams.get(o).cloned().ok_or_else(|| HarmonyDisruption::SpaceErr { space_name: o.clone(), line })?;
+                    let shape = shapes[o].clone();
+                    let g = group_of(&shape);
+                    let alias = format!("{o}⟳wo{k}");
+                    streams.insert(alias.clone(), round_stream(format!("wr{k}_o_{}", ident(o)), g, &shape));
+                    shapes.insert(alias.clone(), shape.clone());
+                    renamed.insert(o.clone(), alias);
+                    outside.push((o.clone(), stream, shape.iter().product::<usize>().max(1), g));
+                }
+                // The body, on the round's streams: a copy is a name for
+                // what it copies, anything else a stage of the round.
+                let first_stage = stages.len();
+                for (j, (e, t, body_line)) in flows.iter().enumerate() {
+                    let e = rename(e, &|name: &str| renamed.get(name).cloned().unwrap_or_else(|| name.to_string()));
+                    if let Expr::Var(v) = &e {
+                        if !is_tau(v) {
+                            shapes.insert((*t).clone(), shapes[v].clone());
+                            renamed.insert((*t).clone(), v.clone());
+                            continue;
+                        }
+                    }
+                    let fresh = format!("{t}⟳wb{k}s{j}");
+                    flow_stage(&e, &fresh, *body_line, tau, numbers, &mut shapes, &mut streams, &mut stages, &mut folds_made, &mut replays)?;
+                    shapes.insert((*t).clone(), shapes[&fresh].clone());
+                    renamed.insert((*t).clone(), fresh);
+                }
+                let end_stage = stages.len();
+                let left = |name: &str| -> (String, String) {
+                    let st = &streams[&renamed[name]];
+                    (st.value.clone(), st.valid.clone())
+                };
+                let carried: Vec<Carried> =
+                    carried.into_iter().map(|(c, st, cells, g)| { let at = left(&c); (c, st, cells, g, at) }).collect();
+                let kept: Vec<(String, Vec<usize>, (String, String))> = kept
+                    .iter()
+                    .map(|(step, history)| (history.clone(), shapes[step].clone(), left(step)))
+                    .collect();
+                // The round's stages and replays start afresh every round.
+                let ws = format!("ws{k}");
+                let mut per_round: BTreeSet<Origin> = (0..groups.len()).map(|g| Origin(format!("walk{k}g{g}"))).collect();
+                for st in stages.iter_mut().skip(first_stage) {
+                    st.round_reset = Some(ws.clone());
+                    per_round.insert(Origin(format!("fold{}", st.index)));
+                    per_round.insert(Origin(format!("replay{}", st.index)));
+                }
+                for r in replays.iter_mut().filter(|r| r.id >= first_stage) {
+                    r.round_reset = Some(ws.clone());
+                    r.per_round = per_round.clone();
+                }
+                // After the walk: each carried space, and each history, on
+                // a stream of its own.
+                for (c, _, cells, _, _) in &carried {
+                    streams.insert(
+                        c.clone(),
+                        Stream {
+                            value: format!("wx{k}_{}", ident(c)),
+                            valid: format!("wxv{k}_{}", ident(c)),
+                            latency: 1,
+                            origin: Origin(format!("walked{k}_{}", ident(c))),
+                            cells: *cells,
+                        },
+                    );
+                    written.insert(c.clone());
+                }
+                for (history, value_shape, _) in &kept {
+                    let shape = walk_history_shape(&source_shape, a, value_shape).unwrap_or_else(|| vec![items]);
+                    let cells = shape.iter().product::<usize>().max(1);
+                    streams.insert(
+                        history.clone(),
+                        Stream {
+                            value: format!("wy{k}_{}", ident(history)),
+                            valid: format!("wyv{k}_{}", ident(history)),
+                            latency: 1,
+                            origin: Origin(format!("walked{k}_{}", ident(history))),
+                            cells,
+                        },
+                    );
+                    shapes.insert(history.clone(), shape);
+                    written.insert(history.clone());
+                }
+                walks.push(Walk {
+                    id: k,
+                    items,
+                    source: (source.clone(), source_stream, source_shape.clone(), a),
+                    item_cells: item_shape.iter().product::<usize>().max(1),
+                    groups,
+                    carried,
+                    outside,
+                    kept,
+                    first_stage,
+                    end_stage,
+                });
+            }
             Statement::Iterate { prelude, src, target } => {
                 let cap = cap.ok_or_else(|| HarmonyDisruption::LoweringErr {
                     detail: "this program iterates (⇒); say how many sweeps it may take with --max-iter".to_string(),
@@ -1180,13 +1432,21 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
     let budget: usize = inputs.iter().map(|(_, c)| *c).max().unwrap_or(0)
         + out_cells
         + stages.iter().map(|s| s.reach + 3).sum::<usize>()
-        + replays.iter().map(|r| 2 * r.cells + 8).sum::<usize>()
+        + replays.iter().map(Replay::clocks).sum::<usize>()
         + loops
             .iter()
             .map(|l| {
                 let round: usize = stages[l.first_stage..=l.update].iter().map(|s| s.reach + 3).sum::<usize>()
-                    + replays.iter().filter(|r| (l.first_stage..=l.update).contains(&r.id)).map(|r| 2 * r.cells + 8).sum::<usize>();
+                    + replays.iter().filter(|r| (l.first_stage..=l.update).contains(&r.id)).map(Replay::clocks).sum::<usize>();
                 (l.cap + 1) * (3 * l.cells + round + 32) + 2 * l.cells
+            })
+            .sum::<usize>()
+        + walks
+            .iter()
+            .map(|w| {
+                let round: usize = stages[w.first_stage..w.end_stage].iter().map(|s| s.reach + 3).sum::<usize>()
+                    + replays.iter().filter(|r| (w.first_stage..w.end_stage).contains(&r.id)).map(Replay::clocks).sum::<usize>();
+                w.source.1.cells + w.items * (w.round_cells() + round + 32) + w.out_cells() + 16
             })
             .sum::<usize>()
         + 16;
@@ -1234,6 +1494,9 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
         let _ = writeln!(sv, "    end");
         let _ = writeln!(sv, "  end");
     }
+    for w in &walks {
+        emit_walk_declarations(&mut sv, w, numbers);
+    }
     for stage in &stages {
         if let Some(r) = replays.iter().find(|r| r.id == stage.index) {
             emit_replay(&mut sv, r, numbers);
@@ -1245,6 +1508,9 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
         if let Some(l) = loops.iter().find(|l| l.update == stage.index) {
             emit_loop_logic(&mut sv, l, stage, numbers);
         }
+    }
+    for w in &walks {
+        emit_walk_logic(&mut sv, w);
     }
     let _ = writeln!(sv);
     let _ = writeln!(sv, "  assign out_OUTPUT = {};", out_stream.value);
@@ -1567,7 +1833,17 @@ fn hoist_folds(
             }
         }
         Expr::Number(_) | Expr::Var(_) | Expr::Call { .. } => expr.clone(),
-        Expr::Grade { .. } => return Err(unsupported("a grade (`⍋` `⍒`), which sorts", line)),
+        // A grade of what the loop leaves alone is ranked once, before it;
+        // one of what changes, every round.
+        Expr::Grade { operand, .. } => {
+            let mut read: BTreeSet<String> = BTreeSet::new();
+            all_spaces(operand, &mut read);
+            if read.iter().any(|n| variant.contains(n)) {
+                expr.clone()
+            } else {
+                extract_folds(expr, line, tau, numbers, shapes, streams, stages, made, replays)?
+            }
+        }
         Expr::AuditTrace(inner) => Expr::AuditTrace(sub(inner, shapes, streams, stages, made, replays)?),
         Expr::Builtin { op, operand } => Expr::Builtin { op: *op, operand: sub(operand, shapes, streams, stages, made, replays)? },
         Expr::Shift { dir, axis, operand } => Expr::Shift { dir: *dir, axis: *axis, operand: sub(operand, shapes, streams, stages, made, replays)? },
@@ -1658,6 +1934,34 @@ fn extract_folds(
             stages.push(stage);
             Expr::Var(name)
         }
+        // A grade is a stage of its own too: it captures its space, ranks
+        // each line, and streams the positions out.
+        Expr::Grade { down, operand, .. } => {
+            let Expr::Var(source) = &**operand else {
+                return Err(unsupported("a grade of a computed value", line));
+            };
+            let shape = shapes.get(source).cloned().ok_or_else(|| HarmonyDisruption::SpaceErr {
+                space_name: source.clone(),
+                line,
+            })?;
+            *made += 1;
+            let name = format!("{}{}", if *down { "⍒" } else { "⍋" }, made);
+            let stage = plan_stage(expr, &name, shape.clone(), Kind::Flow, line, tau, numbers, shapes, streams, stages.len(), replays)?;
+            let origin = stage_origin(&stage, streams);
+            streams.insert(
+                name.clone(),
+                Stream {
+                    value: format!("st{}_{}", stage.index, ident(&name)),
+                    valid: format!("v{}_out", stage.index),
+                    latency: stage.latency,
+                    origin,
+                    cells: shape.iter().product::<usize>().max(1),
+                },
+            );
+            shapes.insert(name.clone(), shape);
+            stages.push(stage);
+            Expr::Var(name)
+        }
         Expr::Number(_) | Expr::Var(_) => expr.clone(),
         Expr::AuditTrace(inner) => Expr::AuditTrace(sub(inner, shapes, streams, stages, made, replays)?),
         Expr::Builtin { op, operand } => Expr::Builtin { op: *op, operand: sub(operand, shapes, streams, stages, made, replays)? },
@@ -1671,6 +1975,12 @@ fn extract_folds(
             mask: sub(mask, shapes, streams, stages, made, replays)?,
             then: sub(then, shapes, streams, stages, made, replays)?,
             other: sub(other, shapes, streams, stages, made, replays)?,
+        },
+        // The positions of a `⌷` are an expression like any other; what it
+        // reads is a space's name.
+        Expr::Gather { index, operand } => Expr::Gather {
+            index: sub(index, shapes, streams, stages, made, replays)?,
+            operand: operand.clone(),
         },
         // Anything else keeps its shape here and is judged by `sources`.
         other => other.clone(),
@@ -1767,7 +2077,22 @@ fn plan_stage(
     let base = main.iter().map(|s| streams[s].latency).max().unwrap_or(1);
     let sparse = origins.iter().any(|o| o.0.starts_with("fold"));
     let uneven = sparse && main.iter().any(|s| streams[s].latency != base);
-    let replay = !broadcast.is_empty() || !whole.is_empty() || !by_place.is_empty() || origins.len() > 1 || uneven;
+    // A grade's stage ranks its source between capturing it and reading it
+    // back, so it is always a replay.
+    let sort = match src {
+        Expr::Grade { down, axis, .. } => {
+            let (stride, extent) = axis_geometry(&shape, *axis).ok_or_else(|| unsupported("a grade along an axis past the shape", line))?;
+            let cells = shape.iter().product::<usize>().max(1);
+            Some(Sort { outer: cells / (stride * extent).max(1), extent, inner: stride, down: *down })
+        }
+        _ => None,
+    };
+    let replay = sort.is_some()
+        || !broadcast.is_empty()
+        || !whole.is_empty()
+        || !by_place.is_empty()
+        || origins.len() > 1
+        || uneven;
 
     // A replay captures every source and streams the main ones back under
     // aliases; the expression reads the aliases.
@@ -1807,6 +2132,7 @@ fn plan_stage(
             broadcast: captured_broadcast,
             round_reset: None,
             per_round: BTreeSet::new(),
+            sort,
         });
         let src = rename(src, &|name: &str| renamed.get(name).cloned().unwrap_or_else(|| name.to_string()));
         let chains: Chains = renamed
@@ -1886,8 +2212,18 @@ fn emit_replay(sv: &mut String, r: &Replay, numbers: Numbers) {
         let _ = writeln!(sv, "  {ty} rpr{k}_{};  // {name} streamed back", ident(name));
     }
     let _ = writeln!(sv, "  logic rpv{k};");
-    let _ = writeln!(sv, "  logic [1:0] rps{k};  // 0 capture, 1 read, 2 done");
+    let _ = writeln!(sv, "  logic [1:0] rps{k};  // 0 capture, 1 read, 2 done, 3 rank");
     let _ = writeln!(sv, "  logic [{}:0] rpi{k};", bits(r.cells) - 1);
+    // A grade ranks each line of its source: cell i of a line goes to
+    // place n, where n counts the cells before it in the grade's order and
+    // the equal ones before it in the line — the stable order. One
+    // comparison a clock: `extent` clocks for every cell.
+    if let Some(sort) = r.sort {
+        let _ = writeln!(sv, "  {ty} rpo{k} [0:{}];  // the positions, ranked", r.cells - 1);
+        let _ = writeln!(sv, "  logic [{}:0] rqo{k};  // the line: before the axis", bits(sort.outer) - 1);
+        let _ = writeln!(sv, "  logic [{}:0] rqt{k};  // the line: after the axis", bits(sort.inner) - 1);
+        let _ = writeln!(sv, "  logic [{}:0] rqa{k}, rqb{k}, rqn{k};  // the cell ranked, the one it is held to, the count", bits(sort.extent) - 1);
+    }
     // Each capture restarts on its own terms: a stream of the round's own
     // making every round, one from outside the loop only on reset.
     for (name, stream) in &all {
@@ -1918,18 +2254,58 @@ fn emit_replay(sv: &mut String, r: &Replay, numbers: Numbers) {
     };
     let _ = writeln!(sv, "  always_ff @(posedge clk) begin : replay{k}");
     let _ = writeln!(sv, "    logic all_captured;");
+    if r.sort.is_some() {
+        let _ = writeln!(sv, "    {ty} xa, xb;");
+        let _ = writeln!(sv, "    logic ahead;");
+        let _ = writeln!(sv, "    logic [{}:0] place;", bits(r.cells) - 1);
+    }
     let _ = writeln!(sv, "    if ({restart}) begin");
     let _ = writeln!(sv, "      rpv{k} <= 1'b0; rps{k} <= 0; rpi{k} <= 0;");
+    if r.sort.is_some() {
+        let _ = writeln!(sv, "      rqo{k} <= 0; rqt{k} <= 0; rqa{k} <= 0; rqb{k} <= 0; rqn{k} <= 0;");
+    }
     let _ = writeln!(sv, "    end else begin");
     let _ = writeln!(sv, "      rpv{k} <= 1'b0;");
     let done: Vec<String> = all.iter().map(|(n, st)| format!("(rpc{k}_{} == {})", ident(n), st.cells)).collect();
     let _ = writeln!(sv, "      all_captured = {};", done.join(" && "));
     let _ = writeln!(sv, "      case (rps{k})");
-    let _ = writeln!(sv, "        0: if (all_captured{begun}) begin rps{k} <= 1; rpi{k} <= 0; end");
+    let first = if r.sort.is_some() { 3 } else { 1 };
+    let _ = writeln!(sv, "        0: if (all_captured{begun}) begin rps{k} <= {first}; rpi{k} <= 0; end");
+    if let Some(sort) = r.sort {
+        let (sid, _) = &r.main[0];
+        let sid = ident(sid);
+        let Sort { outer, extent, inner, down } = sort;
+        let line_base = format!("(rqo{k} * {} + rqt{k})", extent * inner);
+        let position = match numbers {
+            Numbers::Real => format!("real'(rqa{k})"),
+            Numbers::Fixed { .. } => format!("fx_int(rqa{k})"),
+        };
+        let _ = writeln!(sv, "        3: begin");
+        let _ = writeln!(sv, "          xa = rpm{k}_{sid}[{line_base} + rqa{k} * {inner}];");
+        let _ = writeln!(sv, "          xb = rpm{k}_{sid}[{line_base} + rqb{k} * {inner}];");
+        let _ = writeln!(sv, "          ahead = rho_before(xb, xa, 1'b{}) || (!rho_before(xa, xb, 1'b{}) && rqb{k} < rqa{k});", u8::from(down), u8::from(down));
+        let _ = writeln!(sv, "          if (rqb{k} == {}) begin", extent - 1);
+        let _ = writeln!(sv, "            place = {line_base} + (rqn{k} + ahead) * {inner};");
+        let _ = writeln!(sv, "            rpo{k}[place] <= {position};");
+        let _ = writeln!(sv, "            rqb{k} <= 0; rqn{k} <= 0;");
+        let _ = writeln!(sv, "            if (rqa{k} != {}) rqa{k} <= rqa{k} + 1;", extent - 1);
+        let _ = writeln!(sv, "            else begin");
+        let _ = writeln!(sv, "              rqa{k} <= 0;");
+        let _ = writeln!(sv, "              if (rqt{k} != {}) rqt{k} <= rqt{k} + 1;", inner - 1);
+        let _ = writeln!(sv, "              else begin");
+        let _ = writeln!(sv, "                rqt{k} <= 0;");
+        let _ = writeln!(sv, "                if (rqo{k} != {}) rqo{k} <= rqo{k} + 1;", outer - 1);
+        let _ = writeln!(sv, "                else begin rqo{k} <= 0; rps{k} <= 1; rpi{k} <= 0; end");
+        let _ = writeln!(sv, "              end");
+        let _ = writeln!(sv, "            end");
+        let _ = writeln!(sv, "          end else begin rqb{k} <= rqb{k} + 1; rqn{k} <= rqn{k} + ahead; end");
+        let _ = writeln!(sv, "        end");
+    }
     let _ = writeln!(sv, "        1: begin");
     for (name, _) in &r.main {
         let sid = ident(name);
-        let _ = writeln!(sv, "          rpr{k}_{sid} <= rpm{k}_{sid}[rpi{k}];");
+        let from = if r.sort.is_some() { format!("rpo{k}") } else { format!("rpm{k}_{sid}") };
+        let _ = writeln!(sv, "          rpr{k}_{sid} <= {from}[rpi{k}];");
     }
     let _ = writeln!(sv, "          rpv{k} <= 1'b1;");
     let _ = writeln!(sv, "          if (rpi{k} == {}) rps{k} <= 2; else rpi{k} <= rpi{k} + 1;", r.cells - 1);
@@ -2039,6 +2415,7 @@ fn rename(expr: &Expr, f: &dyn Fn(&str) -> String) -> Expr {
         Expr::Drop { count, axis, operand } => Expr::Drop { count: *count, axis: *axis, operand: sub(operand) },
         Expr::Gather { index, operand } => Expr::Gather { index: sub(index), operand: sub(operand) },
         Expr::Pick { mask, then, other } => Expr::Pick { mask: sub(mask), then: sub(then), other: sub(other) },
+        Expr::Grade { down, axis, operand } => Expr::Grade { down: *down, axis: *axis, operand: sub(operand) },
         other => other.clone(),
     }
 }
@@ -2164,6 +2541,214 @@ fn emit_loop_logic(sv: &mut String, l: &Loop, update: &Stage, numbers: Numbers) 
     let _ = writeln!(sv, "        wp{k}_3 <= 1'b1;");
     let _ = writeln!(sv, "      end");
     let _ = writeln!(sv, "      if (wp{k}_3 && wd{k} > d{k}) d{k} <= wd{k};");
+    let _ = writeln!(sv, "    end");
+    let _ = writeln!(sv, "  end");
+}
+
+/// A walk's memories and streams, ahead of the stages that read them.
+fn emit_walk_declarations(sv: &mut String, w: &Walk, numbers: Numbers) {
+    let k = w.id;
+    let ty = numbers.ty();
+    let (source, _, _, _) = &w.source;
+    let source_cells = w.source.1.cells;
+    let _ = writeln!(sv);
+    let _ = writeln!(sv, "  // ---- walk {k}: ⍀ {source}, {} items of {} cells", w.items, w.item_cells);
+    let _ = writeln!(sv, "  {ty} wm{k}_src [0:{}];  // {source}, captured", source_cells - 1);
+    let _ = writeln!(sv, "  logic [{}:0] wcap{k}_src;", bits(source_cells) - 1);
+    let _ = writeln!(sv, "  {ty} wr{k}_item;  // the item, streamed each round");
+    for (c, _, cells, _, _) in &w.carried {
+        let sid = ident(c);
+        let _ = writeln!(sv, "  {ty} wm{k}_c_{sid}_a [0:{}], wm{k}_c_{sid}_b [0:{}];  // {c}, carried: read one, written the other", cells - 1, cells - 1);
+        let _ = writeln!(sv, "  logic [{}:0] wcap{k}_c_{sid}, ww{k}_c_{sid};", bits(*cells) - 1);
+        let _ = writeln!(sv, "  {ty} wr{k}_c_{sid};");
+        let _ = writeln!(sv, "  {ty} wx{k}_{sid};  // {c} after the walk");
+        let _ = writeln!(sv, "  logic wxv{k}_{sid};");
+    }
+    for (o, _, cells, _) in &w.outside {
+        let sid = ident(o);
+        let _ = writeln!(sv, "  {ty} wm{k}_o_{sid} [0:{}];  // {o}, read by the body", cells - 1);
+        let _ = writeln!(sv, "  logic [{}:0] wcap{k}_o_{sid};", bits(*cells) - 1);
+        let _ = writeln!(sv, "  {ty} wr{k}_o_{sid};");
+    }
+    for (h, shape, _) in &w.kept {
+        let hid = ident(h);
+        let cells = shape.iter().product::<usize>().max(1);
+        let _ = writeln!(sv, "  {ty} wh{k}_{hid} [0:{}];  // {h}: every item's value", cells * w.items - 1);
+        let _ = writeln!(sv, "  logic [{}:0] ww{k}_h_{hid};", bits(cells) - 1);
+        let _ = writeln!(sv, "  {ty} wy{k}_{hid};  // {h} after the walk");
+        let _ = writeln!(sv, "  logic wyv{k}_{hid};");
+    }
+    for g in 0..w.groups.len() {
+        let _ = writeln!(sv, "  logic wv{k}_{g};  // the round's streams of {:?}", w.groups[g]);
+    }
+    let _ = writeln!(sv, "  logic ws{k};  // a round starts: the body's stages begin afresh");
+    let _ = writeln!(sv, "  logic wcur{k};  // which buffer of the carried spaces the round reads");
+    let _ = writeln!(sv, "  logic [{}:0] wi{k};", bits(w.round_cells()) - 1);
+    let _ = writeln!(sv, "  logic [{}:0] wj{k};", bits(w.out_cells()) - 1);
+    let _ = writeln!(sv, "  logic [{}:0] wround{k};  // the item", bits(w.items) - 1);
+    let _ = writeln!(sv, "  logic [2:0] wls{k};  // 0 capture, 1 read, 2 drain, 3 emit, 4 done");
+}
+
+/// A walk's controller: capture, one round an item, the write-back of the
+/// carried spaces and the histories, the read-out.
+fn emit_walk_logic(sv: &mut String, w: &Walk) {
+    let k = w.id;
+    let n = w.items;
+    let (_, source_stream, source_shape, a) = &w.source;
+    let source_cells = source_stream.cells;
+    let inner = source_shape[a + 1..].iter().product::<usize>().max(1);
+    let round_cells = w.round_cells();
+    let out_cells = w.out_cells();
+    let _ = writeln!(sv);
+    let _ = writeln!(sv, "  always_ff @(posedge clk) begin : walk{k}");
+    let _ = writeln!(sv, "    logic all_captured, all_written;");
+    let _ = writeln!(sv, "    if (rst) begin");
+    let _ = writeln!(sv, "      wcap{k}_src <= 0;");
+    for (c, ..) in &w.carried {
+        let sid = ident(c);
+        let _ = writeln!(sv, "      wcap{k}_c_{sid} <= 0; ww{k}_c_{sid} <= 0; wxv{k}_{sid} <= 1'b0;");
+    }
+    for (o, ..) in &w.outside {
+        let _ = writeln!(sv, "      wcap{k}_o_{} <= 0;", ident(o));
+    }
+    for (h, ..) in &w.kept {
+        let hid = ident(h);
+        let _ = writeln!(sv, "      ww{k}_h_{hid} <= 0; wyv{k}_{hid} <= 1'b0;");
+    }
+    for g in 0..w.groups.len() {
+        let _ = writeln!(sv, "      wv{k}_{g} <= 1'b0;");
+    }
+    let _ = writeln!(sv, "      ws{k} <= 1'b0; wcur{k} <= 1'b0; wi{k} <= 0; wj{k} <= 0; wround{k} <= 0; wls{k} <= 0;");
+    let _ = writeln!(sv, "    end else begin");
+    let mut pulses = vec![format!("ws{k} <= 1'b0;")];
+    for g in 0..w.groups.len() {
+        pulses.push(format!("wv{k}_{g} <= 1'b0;"));
+    }
+    for (c, ..) in &w.carried {
+        pulses.push(format!("wxv{k}_{} <= 1'b0;", ident(c)));
+    }
+    for (h, ..) in &w.kept {
+        pulses.push(format!("wyv{k}_{} <= 1'b0;", ident(h)));
+    }
+    let _ = writeln!(sv, "      {}", pulses.join(" "));
+    // Capture: the walked space, the carried spaces' first values and what
+    // the body reads from outside, as they stream past.
+    let mut captured = vec![format!("(wcap{k}_src == {source_cells})")];
+    let _ = writeln!(
+        sv,
+        "      if (wls{k} == 0 && {} && wcap{k}_src < {source_cells}) begin wm{k}_src[wcap{k}_src] <= {}; wcap{k}_src <= wcap{k}_src + 1; end",
+        source_stream.valid, source_stream.value
+    );
+    for (c, stream, cells, _, _) in &w.carried {
+        let sid = ident(c);
+        let _ = writeln!(
+            sv,
+            "      if (wls{k} == 0 && {} && wcap{k}_c_{sid} < {cells}) begin wm{k}_c_{sid}_a[wcap{k}_c_{sid}] <= {}; wcap{k}_c_{sid} <= wcap{k}_c_{sid} + 1; end",
+            stream.valid, stream.value
+        );
+        captured.push(format!("(wcap{k}_c_{sid} == {cells})"));
+    }
+    for (o, stream, cells, _) in &w.outside {
+        let sid = ident(o);
+        let _ = writeln!(
+            sv,
+            "      if (wls{k} == 0 && {} && wcap{k}_o_{sid} < {cells}) begin wm{k}_o_{sid}[wcap{k}_o_{sid}] <= {}; wcap{k}_o_{sid} <= wcap{k}_o_{sid} + 1; end",
+            stream.valid, stream.value
+        );
+        captured.push(format!("(wcap{k}_o_{sid} == {cells})"));
+    }
+    let _ = writeln!(sv, "      all_captured = {};", captured.join(" && "));
+    let mut written = vec!["1'b1".to_string()];
+    for (c, _, cells, _, _) in &w.carried {
+        written.push(format!("(ww{k}_c_{} == {cells})", ident(c)));
+    }
+    for (h, shape, _) in &w.kept {
+        written.push(format!("(ww{k}_h_{} == {})", ident(h), shape.iter().product::<usize>().max(1)));
+    }
+    let _ = writeln!(sv, "      all_written = {};", written.join(" && "));
+    let _ = writeln!(sv, "      case (wls{k})");
+    let _ = writeln!(sv, "        0: if (all_captured) begin wls{k} <= 1; wi{k} <= 0; ws{k} <= 1'b1; end");
+    // Read: the item's cells out of the walked space, the carried spaces
+    // out of the buffer the round reads, the outside ones as they are.
+    let _ = writeln!(sv, "        1: begin");
+    let _ = writeln!(
+        sv,
+        "          if (wi{k} < {}) wr{k}_item <= wm{k}_src[(wi{k} / {inner}) * {} + wround{k} * {inner} + (wi{k} % {inner})];",
+        w.item_cells,
+        n * inner
+    );
+    for (c, _, cells, _, _) in &w.carried {
+        let sid = ident(c);
+        let _ = writeln!(sv, "          if (wi{k} < {cells}) wr{k}_c_{sid} <= wcur{k} ? wm{k}_c_{sid}_b[wi{k}] : wm{k}_c_{sid}_a[wi{k}];");
+    }
+    for (o, _, cells, _) in &w.outside {
+        let sid = ident(o);
+        let _ = writeln!(sv, "          if (wi{k} < {cells}) wr{k}_o_{sid} <= wm{k}_o_{sid}[wi{k}];");
+    }
+    for g in 0..w.groups.len() {
+        let _ = writeln!(sv, "          wv{k}_{g} <= (wi{k} < {});", w.group_cells(g));
+    }
+    let _ = writeln!(sv, "          if (wi{k} == {}) wls{k} <= 2; else wi{k} <= wi{k} + 1;", round_cells - 1);
+    let _ = writeln!(sv, "        end");
+    // Drain: when every carried space and every history has its cells,
+    // the next item, or the read-out after the last.
+    let _ = writeln!(sv, "        2: if (all_written) begin");
+    let _ = writeln!(sv, "          wcur{k} <= ~wcur{k};");
+    let _ = writeln!(sv, "          if (wround{k} == {}) begin wls{k} <= 3; wj{k} <= 0; end", n - 1);
+    let mut again: Vec<String> = Vec::new();
+    for (c, ..) in &w.carried {
+        again.push(format!("ww{k}_c_{} <= 0;", ident(c)));
+    }
+    for (h, ..) in &w.kept {
+        again.push(format!("ww{k}_h_{} <= 0;", ident(h)));
+    }
+    let _ = writeln!(
+        sv,
+        "          else begin wround{k} <= wround{k} + 1; wi{k} <= 0; ws{k} <= 1'b1; wls{k} <= 1; {} end",
+        again.join(" ")
+    );
+    let _ = writeln!(sv, "        end");
+    // Emit: the carried spaces and the histories, each on its own stream.
+    let _ = writeln!(sv, "        3: begin");
+    for (c, _, cells, _, _) in &w.carried {
+        let sid = ident(c);
+        let _ = writeln!(
+            sv,
+            "          if (wj{k} < {cells}) begin wx{k}_{sid} <= wcur{k} ? wm{k}_c_{sid}_b[wj{k}] : wm{k}_c_{sid}_a[wj{k}]; wxv{k}_{sid} <= 1'b1; end"
+        );
+    }
+    for (h, shape, _) in &w.kept {
+        let hid = ident(h);
+        let cells = shape.iter().product::<usize>().max(1) * n;
+        let _ = writeln!(sv, "          if (wj{k} < {cells}) begin wy{k}_{hid} <= wh{k}_{hid}[wj{k}]; wyv{k}_{hid} <= 1'b1; end");
+    }
+    let _ = writeln!(sv, "          if (wj{k} == {}) wls{k} <= 4; else wj{k} <= wj{k} + 1;", out_cells - 1);
+    let _ = writeln!(sv, "        end");
+    let _ = writeln!(sv, "        default: ;");
+    let _ = writeln!(sv, "      endcase");
+    // The writers: what the body leaves in a carried space into the buffer
+    // the next round reads; a kept space's cells into its history at this
+    // item's place along the walked axis.
+    for (c, _, cells, _, (value, valid)) in &w.carried {
+        let sid = ident(c);
+        let _ = writeln!(sv, "      if ((wls{k} == 1 || wls{k} == 2) && {valid} && ww{k}_c_{sid} < {cells}) begin");
+        let _ = writeln!(sv, "        if (wcur{k}) wm{k}_c_{sid}_a[ww{k}_c_{sid}] <= {value}; else wm{k}_c_{sid}_b[ww{k}_c_{sid}] <= {value};");
+        let _ = writeln!(sv, "        ww{k}_c_{sid} <= ww{k}_c_{sid} + 1;");
+        let _ = writeln!(sv, "      end");
+    }
+    for (h, shape, (value, valid)) in &w.kept {
+        let hid = ident(h);
+        let cells = shape.iter().product::<usize>().max(1);
+        let v_inner = shape[(*a).min(shape.len())..].iter().product::<usize>().max(1);
+        let _ = writeln!(sv, "      if ((wls{k} == 1 || wls{k} == 2) && {valid} && ww{k}_h_{hid} < {cells}) begin");
+        let _ = writeln!(
+            sv,
+            "        wh{k}_{hid}[(ww{k}_h_{hid} / {v_inner}) * {} + wround{k} * {v_inner} + (ww{k}_h_{hid} % {v_inner})] <= {value};",
+            n * v_inner
+        );
+        let _ = writeln!(sv, "        ww{k}_h_{hid} <= ww{k}_h_{hid} + 1;");
+        let _ = writeln!(sv, "      end");
+    }
     let _ = writeln!(sv, "    end");
     let _ = writeln!(sv, "  end");
 }
@@ -2449,6 +3034,10 @@ fn functions(numbers: Numbers) -> String {
   function automatic cell_t rho_ind(input cell_t x);
     rho_ind = (x != {zero}) ? {one} : {zero};
   endfunction
+  // A grade's order: rising or falling by value.
+  function automatic logic rho_before(input cell_t x, input cell_t y, input logic down);
+    rho_before = down ? (x > y) : (x < y);
+  endfunction
   function automatic cell_t rho_extreme(input cell_t l, input cell_t r, input logic greater);
     rho_extreme = greater ? ((l > r) ? l : r) : ((l < r) ? l : r);
   endfunction
@@ -2511,6 +3100,11 @@ const REAL_FUNCTIONS: &str = r#"
   // 1 where the value is not zero (a NaN is not zero), 0 at zero.
   function automatic real rho_ind(input real x);
     return (x != $bitstoreal(64'h0)) ? $bitstoreal(64'h3FF0000000000000) : $bitstoreal(64'h0);
+  endfunction
+  // A grade's order: by value, -0 equal to +0, a NaN after every number
+  // whichever way the grade runs.
+  function automatic logic rho_before(input real x, input real y, input logic down);
+    rho_before = !rho_is_nan(x) && (rho_is_nan(y) || (down ? (x > y) : (x < y)));
   endfunction
   // IEEE 754-2019 maximum / minimum: a NaN propagates, -0 orders below +0.
   function automatic real rho_extreme(input real l, input real r, input logic greater);

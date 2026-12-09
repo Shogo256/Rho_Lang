@@ -4354,6 +4354,155 @@ fn test_the_turns_and_index_by_value_read_a_replays_memory_by_place() {
     assert_eq!(run.output[0], -2.0);
 }
 
+/// A grade in the circuit: its stage captures the space, ranks each line
+/// one comparison a clock, and streams the positions out, held to the
+/// interpreter's order (stable, NaN last) in `real` and in fixed point —
+/// on both axes, as the start of a top-k, and inside a `⇒`, over what the
+/// loop changes and over what it does not.
+#[test]
+fn test_a_grade_is_a_ranking_stage_of_the_circuit() {
+    if !verilator_available() {
+        eprintln!("verilator not found: circuit test skipped");
+        return;
+    }
+    use rho_lang::codegen::sv::Numbers;
+    use rho_lang::numeric::Fixed;
+    type Q = Fixed<32, 16>;
+    let both = "{\n    INPUT:◯ □ 4 6\n    (⌊ INPUT) → F\n    ((⍋1F) + (10.0 × (⍒0F)) + (100.0 × (⍒INPUT))) → =\n}";
+    let topk = "{\n    INPUT:◯ □ 4 6\n    (⍒1INPUT) → G\n    ((G + (6.0 × (⍳0 INPUT))) ⌷ INPUT) → S\n    (3 ↑1 S) → =\n}";
+    let changing = "{\n    INPUT:◯ □ 12\n    INPUT → U\n    (((⍋U) + U) / 2.0) ⇒ U\n    U → =\n}";
+    let still = "{\n    INPUT:◯ □ 12\n    INPUT → U\n    (((⍒INPUT) + U) / 2.0) ⇒ U\n    U → =\n}";
+    let grid: Vec<f64> = (0..24).map(|i| ((i as f64) * 0.7).sin() * 2.0 + (i % 5) as f64 * 0.25).collect();
+    let line: Vec<f64> = (0..12).map(|i| ((i * 5) % 7) as f64 - 3.0).collect();
+    type Spaces = Vec<(&'static str, Vec<usize>, Vec<f64>)>;
+    let cases: [(&str, &str, Spaces, Option<usize>); 4] = [
+        ("both", both, vec![("INPUT", vec![4, 6], grid.clone())], None),
+        ("topk", topk, vec![("INPUT", vec![4, 6], grid.clone())], None),
+        ("changing", changing, vec![("INPUT", vec![12], line.clone())], Some(6)),
+        ("still", still, vec![("INPUT", vec![12], line.clone())], Some(6)),
+    ];
+    for (name, source, inputs, cap) in &cases {
+        let block = parse_rho_program(source).unwrap();
+        let options = Options { tau: 1e-6, max_sweeps: cap.unwrap_or(1) };
+        for numbers in [Numbers::Real, Numbers::Fixed { width: 32, frac: 16 }] {
+            let meant: Vec<f64> = match numbers {
+                Numbers::Real => {
+                    let mut env: Env<f64> = Env::new();
+                    for (n, shape, data) in inputs {
+                        env.insert(n.to_string(), Grid::from(shape.clone(), data.clone()));
+                    }
+                    interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.clone()
+                }
+                Numbers::Fixed { .. } => {
+                    let mut env: Env<Q> = Env::new();
+                    for (n, shape, data) in inputs {
+                        env.insert(n.to_string(), Grid::from(shape.clone(), data.iter().map(|v| Q::from_f64(*v)).collect()));
+                    }
+                    interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.iter().map(|c| c.to_f64()).collect()
+                }
+            };
+            let circuit = rho_lang::codegen::sv::emit(&block, options.tau, *cap, numbers).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let dir = format!("target/sv_grade_{name}_{}", if matches!(numbers, Numbers::Real) { "real" } else { "fixed" });
+            let feed: Vec<Vec<f64>> = circuit.inputs.iter().map(|(n, _)| inputs.iter().find(|(m, _, _)| m == n).unwrap().2.clone()).collect();
+            let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new(&dir), &feed).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(bits(&run.output), bits(&meant), "{name} {numbers:?}: circuit vs interpreter\n{}", circuit.module);
+        }
+    }
+    // NaN after every number both ways, and -0 equal to +0, in `real`.
+    let source = "{\n    INPUT:◯ □ 7\n    ((⍋INPUT) + (10.0 × (⍒INPUT))) → =\n}";
+    let input = vec![3.0, 1.0, f64::NAN, 1.0, -0.0, 0.0, 2.0];
+    let block = parse_rho_program(source).unwrap();
+    let circuit = rho_lang::codegen::sv::emit(&block, 0.0, None, Numbers::Real).unwrap();
+    let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new("target/sv_grade_nan"), &[input]).unwrap();
+    let up = [4.0, 5.0, 1.0, 3.0, 6.0, 0.0, 2.0];
+    let down = [0.0, 6.0, 1.0, 3.0, 4.0, 5.0, 2.0];
+    let expected: Vec<f64> = up.iter().zip(&down).map(|(u, d)| u + 10.0 * d).collect();
+    assert_eq!(run.output, expected);
+}
+
+/// A walk in the circuit: a loop of one round per item, the item and the
+/// carried spaces streamed through the body's stages each round, what the
+/// body leaves written back, a kept space's cells into its history. Held
+/// to the interpreter bit for bit: BPU's change detector (examples/cusum.rho)
+/// in `real`, and a walk along an inner axis whose body shifts, grades and
+/// folds, keeping two histories, in `real` and in fixed point.
+#[test]
+fn test_a_walk_is_a_loop_of_one_round_an_item_in_the_circuit() {
+    if !verilator_available() {
+        eprintln!("verilator not found: circuit test skipped");
+        return;
+    }
+    use rho_lang::codegen::sv::Numbers;
+    use rho_lang::numeric::Fixed;
+    type Q = Fixed<32, 16>;
+    let inner = "{\n    INPUT:◯ □ 3 5\n    (◇<1 INPUT) → C\n    ⍀1 INPUT → X {\n        ((▷C) + (X × 0.5)) → C\n        ((⍋C) + X) → K\n        (◇+ K) → S\n    }\n    ((K × 2.0) + (□1 C)) → T\n    (T + (□1 (◇+ S))) → =\n}";
+    let running = "{\n    INPUT:◯ □ 6 4\n    OFFSET:◯ □ 4\n    (◇+0 INPUT) → C\n    ⍀0 INPUT → X {\n        ((C × 0.5) + (X - OFFSET)) → C\n        (C ⌈ X) → M\n    }\n    (M + (□0 C)) → =\n}";
+    let grid: Vec<f64> = (0..15).map(|i| ((i * 7) % 11) as f64 - 4.0).collect();
+    let rows: Vec<f64> = (0..24).map(|i| ((i as f64) * 0.7).sin() * 2.0).collect();
+    let offset = vec![0.5, -1.0, 0.25, 2.0];
+    type Spaces = Vec<(&'static str, Vec<usize>, Vec<f64>)>;
+    let cases: [(&str, &str, Spaces); 2] = [
+        ("inner", inner, vec![("INPUT", vec![3, 5], grid.clone())]),
+        ("running", running, vec![("INPUT", vec![6, 4], rows.clone()), ("OFFSET", vec![4], offset.clone())]),
+    ];
+    for (name, source, inputs) in &cases {
+        let block = parse_rho_program(source).unwrap();
+        let options = Options { tau: 0.0, max_sweeps: 1 };
+        for numbers in [Numbers::Real, Numbers::Fixed { width: 32, frac: 16 }] {
+            let meant: Vec<f64> = match numbers {
+                Numbers::Real => {
+                    let mut env: Env<f64> = Env::new();
+                    for (n, shape, data) in inputs {
+                        env.insert(n.to_string(), Grid::from(shape.clone(), data.clone()));
+                    }
+                    interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.clone()
+                }
+                Numbers::Fixed { .. } => {
+                    let mut env: Env<Q> = Env::new();
+                    for (n, shape, data) in inputs {
+                        env.insert(n.to_string(), Grid::from(shape.clone(), data.iter().map(|v| Q::from_f64(*v)).collect()));
+                    }
+                    interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.iter().map(|c| c.to_f64()).collect()
+                }
+            };
+            let circuit = rho_lang::codegen::sv::emit(&block, options.tau, None, numbers).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let dir = format!("target/sv_walk_{name}_{}", if matches!(numbers, Numbers::Real) { "real" } else { "fixed" });
+            let feed: Vec<Vec<f64>> = circuit.inputs.iter().map(|(n, _)| inputs.iter().find(|(m, _, _)| m == n).unwrap().2.clone()).collect();
+            let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new(&dir), &feed).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(bits(&run.output), bits(&meant), "{name} {numbers:?}: circuit vs interpreter\n{}", circuit.module);
+        }
+    }
+
+    // The change detector, 512 samples with a shift, from a fresh state.
+    let source = std::fs::read_to_string("examples/cusum.rho").unwrap().replace("XS:◯ □ 4096 1", "XS:◯ □ 512 1");
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let xs: Vec<f64> = (0..512)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let noise = ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 2.0;
+            noise + if (300..400).contains(&i) { 6.0 } else { 0.0 }
+        })
+        .collect();
+    let block = parse_rho_program(&source).unwrap();
+    let mut env: Env = Env::new();
+    env.insert("XS".to_string(), Grid::from(vec![512, 1], xs.clone()));
+    for q in ["MEAN0", "VAR0", "UP0", "DOWN0", "SEEN0", "ALARM0"] {
+        env.insert(q.to_string(), Grid::from(vec![1], vec![0.0]));
+    }
+    let meant = interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells.clone();
+    assert!(meant.contains(&1.0), "the shift should raise the alarm");
+    let circuit = rho_lang::codegen::sv::emit(&block, 0.0, None, Numbers::Real).unwrap();
+    let feed: Vec<Vec<f64>> = circuit
+        .inputs
+        .iter()
+        .map(|(n, _)| if n == "XS" { xs.clone() } else { vec![0.0] })
+        .collect();
+    let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new("target/sv_walk_cusum"), &feed).unwrap();
+    assert_eq!(bits(&run.output), bits(&meant));
+}
+
 // --------------------------------------------------------------------------
 // The program as JAX: run on the CPU through XLA and held to the interpreter.
 // Needs a python that imports jax ($RHO_JAX_PYTHON or python3); skipped

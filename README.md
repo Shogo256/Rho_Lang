@@ -112,8 +112,8 @@ not accepted.
 (SIMD, threads, fused flows), a JAX module (`jit` and `vmap`; `grad` over
 programs without `⇒`, which is a `while_loop`; a walk is a `lax.scan`), and a
 SystemVerilog streaming pipeline (one cell per clock, fixed point,
-synthesised by Yosys). The circuit does not take a walk or a grade yet, and
-says so with the line.
+synthesised by Yosys). In the circuit a grade is a stage that ranks each
+line one comparison a clock, and a walk is a loop of one round per item.
 
 **Programs people write in it.** Image filters and morphology, stencil PDE
 relaxation and diffusion, reaction–diffusion and cellular automata, Monte
@@ -121,7 +121,7 @@ Carlo and procedural noise, small linear algebra (products, norms, softmax,
 layer normalisation), lookup and colour maps, FIR filtering and pulse
 shaping, distance fields for path planning, change detection and other
 stream state, top-K selection and medians — and the same programs as FPGA
-datapaths, walks and grades apart.
+datapaths.
 
 **Not in the language, by decision.** Scatter, strings, nested arrays,
 data-dependent branching beyond `⇒`, an integer type, FFT — each would break

@@ -43,6 +43,18 @@ caught a version of the example whose first sample did not reset the state.
 The differential test makes a choice in about one program in three, one
 side a quotient or a log as often as not.
 
+Walks and grades in the circuit. A grade is a stage of its own: its replay
+captures the space, ranks each line one comparison a clock (`extent` clocks
+a cell; stable, NaN last, read from the bits, since Verilator folds
+`x != x` to false), and streams the positions out. A walk is a loop of one
+round per item: the item, the carried spaces and what the body reads from
+outside stream through the body's stages, what the body leaves in a carried
+space is written into its other buffer and a kept space's cells into its
+history at the item's place, and after the last item both stream out.
+examples/cusum.rho runs as a circuit, held to the interpreter bit for bit.
+A grade inside a `⌷`'s positions is now made a stage like any other; before,
+it was left in the expression and the circuit's emitter panicked.
+
 A faster grade. The runtime's radix sort moves each key with its position,
 eleven bits at a time, with every digit's counts from one read of the line:
 a million random doubles grade in 56 ms on an i7-8550U, from 70 (`qsort` of

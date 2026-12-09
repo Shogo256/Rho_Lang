@@ -1279,6 +1279,11 @@ fn main() {
             .and_then(|r| r.parse::<usize>().ok())
             .is_none_or(|only| only == round);
         if circuit_leg && this_round {
+            // DIFFTEST_ECHO prints each program before its circuit is
+            // made, so one that stops the emitter can be found.
+            if std::env::var("DIFFTEST_ECHO").is_ok() {
+                eprintln!("ROUND {round}\n{source}");
+            }
             let numbers = rho_lang::codegen::sv::Numbers::Real;
             if let Ok(circuit) = rho_lang::codegen::sv::emit(&block, RUN.tau, Some(SWEEPS), numbers) {
                 // The circuit as written, and fused when fusing changes it.

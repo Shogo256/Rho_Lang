@@ -11,15 +11,40 @@
   |_|
 ```
 
-**An array language in the line of APL, compiled to native kernels.**
+**Write a computation once; get the same answer on a PC and on an FPGA.**
 
-ρ writes computation over whole arrays — no indices, no loops. A shift reads a
-neighbour, a fold collapses an axis, a scan runs along one, a lift stretches
-one array against another, a grade puts a line in order, `⇒` repeats a flow
-to a fixed point, and `⍀` walks an axis carrying a state from item to item.
-Shapes are declared, so a program becomes a straight native kernel — or a JAX
-module, or a circuit — and every one of them is held to a reference
-interpreter.
+ρ is an array language in the line of APL for the part of a system that
+computes: a filter, a detector, a statistic, a stencil. You write what each
+cell is, over whole arrays, with no indices and no loops, and `rhoc` makes a
+native kernel, a JAX module or a circuit of it.
+
+## What it gives you
+
+- **The same answer everywhere.** The kernel on your PC, the JAX module and
+  the circuit are each held to one reference interpreter, cell for cell, by
+  a differential test that runs on every push. What you check against that
+  reference is what the hardware gives: the circuit is not rewritten in an
+  HDL, it is generated from the same source and compared bit for bit with
+  the reference run at the circuit's own number format.
+- **The memory and the time are known before anything runs.** Every buffer's
+  size comes from the declared shapes; the kernel's metadata lists them, and
+  every memory of a circuit is declared in its SystemVerilog with a size the
+  shapes fixed, before synthesis. A flow is one sweep, a walk runs as many
+  items as its shape has, and a fixed point `⇒` stops at the cap you give at
+  compile time, so the longest a call can take is fixed too.
+- **A program always finishes.** There is no way to write one that runs
+  forever: no recursion, no unbounded loop.
+- **Claims are checked before running.** `! (expr)` is tested at compile time
+  by interval arithmetic that models binary64 rounding, and a program that
+  must not leak its data through timing is refused by `--constant-time` if
+  it could.
+
+| Target | How | Held to the reference interpreter |
+|---|---|---|
+| A native kernel (`.so`, C ABI, Python) | `rhoc program.rho` | bit for bit, at f64 and f32, with every sweep split across threads |
+| A static library for aarch64 (`.a`, C ABI), cross-compiled | `rhoc program.rho --target aarch64-linux-gnu --emit-static libk.a --symbol-prefix k` | bit for bit, at f64 and f32, under `qemu-aarch64`; `exp`, `log`, `sin` and `cos` are the target C library's |
+| A JAX module for CPU, GPU, TPU | `rhoc program.rho --emit-jax m.py` | bit for bit where XLA allows; within one ulp at the scale of the space where XLA reorders a fold or uses its own `exp` |
+| A SystemVerilog pipeline, one cell per clock | `rhoc program.rho --emit-sv dir --fixed 32.16` | bit for bit: in `real` with the f64 kernel, in fixed point `W.F` with the interpreter run at `W.F`; Yosys and nextpnr synthesise it |
 
 ```rho
 {
@@ -35,16 +60,74 @@ interpreter.
 rhoc jacobi.rho --tau 1e-12 --max-iter 200 --run INPUT=field.bin --write OUTPUT=out.bin
 ```
 
-## What a program becomes
+## Why it holds
 
-| Target | How | Held to the interpreter |
-|---|---|---|
-| A native kernel (`.so`, C ABI, Python) | `rhoc program.rho` | bit for bit, at f64 and f32, with every sweep split across threads |
-| A static library for aarch64 (`.a`, C ABI), cross-compiled | `rhoc program.rho --target aarch64-linux-gnu --emit-static libk.a --symbol-prefix k` | bit for bit, at f64 and f32, under `qemu-aarch64`; `exp`, `log`, `sin` and `cos` are the target C library's and are not held: measured with glibc 2.43 on both sides, they agreed in every cell |
-| A JAX module for CPU, GPU, TPU | `rhoc program.rho --emit-jax m.py` | bit for bit where XLA allows; within one ulp at the scale of the space where XLA reorders a fold or uses its own `exp` |
-| A SystemVerilog pipeline, one cell per clock | `rhoc program.rho --emit-sv dir --fixed 32.16` | bit for bit, in `real` and in fixed point; Yosys and nextpnr synthesise it |
+Each of these comes from keeping the language small, and each restriction
+is the reason for a guarantee above.
 
-## What ρ can do
+- **Shapes are fixed at compile time**, so every read has a known place and
+  every buffer a known size: the memory is known before running, a read
+  never leaves its buffer, and a circuit's memories are sized before
+  synthesis.
+- **There is no branch.** Every cell evaluates the same expression; a choice
+  is `◐`, a multiplexer, not a jump. So the instructions do not depend on the
+  values, a vector unit and a pipeline run the program as written, and the
+  same expression means the same thing on every target.
+- **There is no recursion.** Functions are expanded where they are called,
+  and a definition comes before its use. With `⇒` capped and a walk bounded
+  by its shape, every program finishes.
+- **There is no input or output.** A program is a function from its input
+  spaces to the spaces it writes. Nothing it does depends on a file, a clock
+  or a device, which is why one source can be a kernel, a JAX module and a
+  circuit with one meaning.
+- **Left out by decision:** scatter, strings, nested arrays, data-dependent
+  branching beyond `⇒`, an integer type, FFT — each would break the property
+  everything rests on, that a cell is one expression of other cells with a
+  shape known in advance.
+
+## What it is for, and what it is not
+
+**For:** signal processing in sensors and instruments, anomaly and change
+detection, statistics over a stream — data that keeps arriving and goes
+through the same computation each time. Also image filters and morphology,
+stencil relaxation and diffusion, cellular automata, Monte Carlo and
+procedural noise, small linear algebra (products, norms, softmax), lookup
+tables and colour maps, FIR filtering, distance fields, top-K selection —
+and the same programs as FPGA datapaths.
+
+**Not for:** web services, applications, reading and writing files, dynamic
+data structures. ρ has no input or output, so whatever talks to the outside
+is written by the caller: C, Python or JAX around a kernel, and around a
+circuit an HDL that schedules it, buffers its input and routes its result
+(Bluespec fits: ρ computes, the HDL decides when and where).
+
+## What it does not do yet
+
+- **A circuit has one output port**, `OUTPUT` (with the sweeps and
+  convergence of its `⇒` loops). The kernel and the JAX module give back
+  every space a program writes; a circuit with several results is several
+  programs.
+- **A circuit has no backpressure.** It takes one frame per call: the cells
+  of its inputs on consecutive clocks, then a reset before the next frame.
+  There is no `ready`; holding input back is the caller's.
+- **A circuit has one number format**, the `--fixed W.F` of every space.
+- **A grade in a circuit is slow on a long line**: one comparison a clock, so
+  about `n²` clocks for a line of `n`.
+- **`--explain` does not count every memory of a circuit.** It counts the
+  memories of the stages that read by place; a walk's and a `⇒` loop's are
+  in the SystemVerilog but not in its sum.
+- **A fixed-point run on the PC is not a flag.** `rhoc --run` computes in f64
+  or f32; the fixed-point reference a circuit is held to is the library's
+  interpreter over `numeric::Fixed`.
+- **The JAX module is not bit for bit everywhere**: within one ulp where XLA
+  reorders a fold or uses its own `exp`.
+- **The checks are tests and interval arithmetic, not proofs.** The
+  differential test refutes, it does not prove; Lean definitions are emitted
+  only for the integer arithmetic a kernel computes exactly.
+- **It is not faster than hand-tuned BLAS or cuDNN.** Past the cache a sweep
+  runs at the memory bus's speed.
+
+## The language
 
 **Grids.** A program declares spaces with shapes of any rank and writes flows
 over them, whole. Several inputs, several intermediates; a caller may read any
@@ -107,29 +190,6 @@ every round.
 output are refused with a line. `! (expr)` is checked by interval arithmetic
 that models binary64 rounding, so a claim that only holds over the reals is
 not accepted.
-
-**Three targets from one source.** A native shared library with a C ABI
-(SIMD, threads, fused flows), a JAX module (`jit` and `vmap`; `grad` over
-programs without `⇒`, which is a `while_loop`; a walk is a `lax.scan`), and a
-SystemVerilog streaming pipeline (one cell per clock, fixed point,
-synthesised by Yosys). In the circuit a grade is a stage that ranks each
-line one comparison a clock, and a walk is a loop of one round per item.
-
-**Programs people write in it.** Image filters and morphology, stencil PDE
-relaxation and diffusion, reaction–diffusion and cellular automata, Monte
-Carlo and procedural noise, small linear algebra (products, norms, softmax,
-layer normalisation), lookup and colour maps, FIR filtering and pulse
-shaping, distance fields for path planning, change detection and other
-stream state, top-K selection and medians — and the same programs as FPGA
-datapaths.
-
-**Not in the language, by decision.** Scatter, strings, nested arrays,
-data-dependent branching beyond `⇒`, an integer type, FFT — each would break
-the one property everything rests on, that a cell is one expression of other
-cells with a shape known in advance. A grade keeps it: its result has its
-operand's shape, and each cell is a position. A walk keeps it too: the body
-is flows over shapes known in advance, run a number of times the shape
-fixes.
 
 ## Quick start
 

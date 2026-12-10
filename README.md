@@ -403,8 +403,7 @@ the kernel; the circuit numbers come from Yosys 0.67 and nextpnr 0.11.
 | A 16×16 stencil as a circuit, Q16.16 | 401 LUT4 at 75.8 MHz on an iCE40 HX8K |
 | A 48-cell Jacobi loop as a circuit, Q16.16 | 642 LUT4, 3 block RAMs at 89 MHz on an ECP5 (104 MHz through the `step` body) |
 
-Two caveats: past the cache the memory bus is the limit, and the `!` check
-models round-to-nearest without infinities, subnormals or NaN.
+Past the cache, a sweep runs at the memory bus's speed.
 
 ## What ρ claims — and how each claim is checked
 
@@ -478,12 +477,7 @@ models round-to-nearest without infinities, subnormals or NaN.
    sweep, threads give 3–4x in cache. *Checked by:* the numbers above,
    measured with a C harness.
 
-**What it does not claim.** It is not faster than hand-tuned BLAS or cuDNN
-and does not try to be; the JAX module is not bit-identical; the checks are
-tests and interval arithmetic, not machine-checked proofs; a circuit's clock
-on parts without DSP slices is set by combinational multipliers (34 MHz for
-a Q16.16 constant division on an iCE40); and the language leaves out what
-the list above says it leaves out.
+What it does not do yet is listed near the top, under *What it does not do yet*.
 
 ## Read on
 

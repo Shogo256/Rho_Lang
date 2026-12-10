@@ -3046,12 +3046,18 @@ fn functions(numbers: Numbers) -> String {
   function automatic cell_t rho_extreme(input cell_t l, input cell_t r, input logic greater);
     rho_extreme = greater ? ((l > r) ? l : r) : ((l < r) ? l : r);
   endfunction
-  // APL's residue: B - A * floor(B / A); 0 | B is B.
+  // APL's residue: B - A * floor(B / A); 0 | B is B. Both cells carry the
+  // same 2^F, so it is the residue of the raw integers, exact: the
+  // remainder toward zero, moved by A when its sign is not A's.
   function automatic cell_t rho_residue(input cell_t a, input cell_t b);
-    cell_t q, rem;
-    q = fx_floor(fx_div(b, a));
-    rem = fx_sub(b, fx_mul(a, q));
-    rho_residue = (a == {zero}) ? b : rem;
+    wide_t x, y, r;
+    x = b;
+    y = a;
+    if (a == {zero}) y = 1;
+    r = x % y;
+    if (r != 0 && ((r < 0) != (y < 0))) r = r + y;
+    if (a == {zero}) rho_residue = b;
+    else rho_residue = r;
   endfunction
   // The roll over the cell's bits, sign-extended to 64: the top {f} bits of
   // the hash are the fraction of a number in [0, 1).

@@ -6987,3 +6987,44 @@ fn test_a_circuit_loop_waits_for_its_round_and_keeps_a_sums_order() {
         assert_eq!(bits(&run.output), bits(&meant), "{name}: circuit vs interpreter");
     }
 }
+
+#[test]
+fn test_a_fixed_point_residue_of_a_negative_number_takes_the_divisors_sign() {
+    // B - A × ⌊B ÷ A⌋ with the quotient truncated to F bits loses the
+    // fraction the floor needs when it is negative and below 2^-F, and the
+    // residue came out negative. Both the reference and the circuit now
+    // take it on the raw integers. The cases are BPU's, with the exact
+    // answers written out, so a shared mistake cannot pass.
+    use rho_lang::codegen::sv::Numbers;
+    use rho_lang::numeric::Fixed;
+    let block = parse_rho_program("{\n    A:◯ □ 6\n    B:◯ □ 6\n    (A | B) → =\n}").unwrap();
+    fn reference<const W: u32, const F: u32>(block: &rho_lang::ast::ToposBlock, a: &[f64], b: &[f64]) -> Vec<f64> {
+        let mut env: Env<Fixed<W, F>> = Env::new();
+        env.insert("A".to_string(), Grid::from(vec![6], a.iter().map(|v| Fixed::from_f64(*v)).collect()));
+        env.insert("B".to_string(), Grid::from(vec![6], b.iter().map(|v| Fixed::from_f64(*v)).collect()));
+        interpret_with(block, &env, &Options { tau: 0.0, max_sweeps: 1 }).unwrap()["OUTPUT"].cells.iter().map(|c| c.to_f64()).collect()
+    }
+    let tiny = 1.0 / 65536.0;
+    // The format's width and fraction bits, then A, B and A | B.
+    type Case = (u32, u32, [f64; 6], [f64; 6], [f64; 6]);
+    let cases: [Case; 3] = [
+        (34, 0, [65536.0, 7.0, -7.0, 5.0, 0.0, 3.0], [-196615.0, -15.0, 15.0, 15.0, -4.0, -1.0], [65529.0, 6.0, -6.0, 0.0, -4.0, 2.0]),
+        (32, 16, [3.0, 3.0, -3.0, 0.5, 2.0, 7.0], [-(3.0 + tiny), 3.0 + tiny, 3.0 + tiny, -0.75, -0.0, -14.0], [3.0 - tiny, tiny, -(3.0 - tiny), 0.25, 0.0, 0.0]),
+        (16, 2, [7.0, 5.0, -5.0, 2.5, 1.0, 4.0], [-15.0, -10.25, 10.25, -0.25, -0.75, -16.0], [6.0, 4.75, -4.75, 2.25, 0.25, 0.0]),
+    ];
+    for (width, frac, a, b, want) in cases {
+        let meant = match (width, frac) {
+            (34, 0) => reference::<34, 0>(&block, &a, &b),
+            (32, 16) => reference::<32, 16>(&block, &a, &b),
+            _ => reference::<16, 2>(&block, &a, &b),
+        };
+        assert_eq!(meant, want, "{width}.{frac}: the reference");
+        if !verilator_available() {
+            eprintln!("verilator not found: circuit test skipped");
+            continue;
+        }
+        let circuit = rho_lang::codegen::sv::emit(&block, 0.0, None, Numbers::Fixed { width, frac }).unwrap();
+        let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new(&format!("target/sv_residue_{width}_{frac}")), &[a.to_vec(), b.to_vec()]).unwrap();
+        assert_eq!(run.output, want, "{width}.{frac}: the circuit\n{}", circuit.module);
+    }
+}

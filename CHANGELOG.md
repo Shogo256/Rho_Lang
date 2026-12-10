@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+The residue in fixed point. `A | B` was computed as written,
+B - A × ⌊B ÷ A⌋, with the quotient truncated toward zero at F bits; when
+the quotient was negative and its fraction below 2^-F, the truncation lost
+the fraction the floor needed, and the residue came out negative:
+`65536 | -196615` gave -7 at `--fixed 34.0` instead of 65529. The
+reference interpreter used the same formula, so the circuit agreed with it
+and the random programs did not show it; found by BPU. Both now take the
+residue of the raw integers, which is exact because the two values carry
+the same 2^F: the remainder toward zero, moved by A when its sign is not
+A's. In the circuit that is one divider of the cell's width and no
+multiplier. Floating point is unchanged. The test holds the reference and
+the circuit to answers written out by hand.
+
 ## 1.7.0 — 2026-12-10
 
 A space read under two lifts at once in the circuit. `(□1 X) - (□0 X)`,

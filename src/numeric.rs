@@ -39,6 +39,16 @@ pub trait Numeric: Clone + fmt::Debug {
     /// The largest whole number not above the value. What a residue is built
     /// from; not a named function of the language.
     fn floor(&self) -> Self;
+    /// APL's residue `self | b`: B - A × ⌊B ÷ A⌋, so the result takes the
+    /// sign of A, and 0 | B is B. Floating point computes it as written;
+    /// fixed point computes it exactly on the raw integers, since its
+    /// quotient truncated to F bits can lose the fraction that the floor
+    /// needs.
+    fn residue(&self, b: &Self) -> Self {
+        let quotient = b.div(self).floor();
+        let remainder = b.sub(&self.mul(&quotient));
+        Self::select(&self.compare(&Self::constant(0.0), Compare::Eq), b, &remainder)
+    }
 
     fn compare(&self, other: &Self, how: Compare) -> Self::Bool;
     fn select(condition: &Self::Bool, when_true: &Self, when_false: &Self) -> Self;
@@ -404,6 +414,20 @@ impl<const W: u32, const F: u32> Numeric for Fixed<W, F> {
     }
     fn floor(&self) -> Self {
         self.unary(BuiltinOp::Floor)
+    }
+    // Both values carry the same 2^F, so the residue of the raw integers is
+    // the raw residue, exact: B mod A rounded toward minus infinity, which
+    // is the remainder toward zero moved by A when its sign is not A's.
+    fn residue(&self, b: &Self) -> Self {
+        if self.raw == 0 {
+            return *b;
+        }
+        let a = self.raw as i128;
+        let mut r = b.raw as i128 % a;
+        if r != 0 && (r < 0) != (a < 0) {
+            r += a;
+        }
+        Self::wrap(r)
     }
     fn compare(&self, o: &Self, how: Compare) -> bool {
         match how {

@@ -706,11 +706,7 @@ fn eval_cell<S: Numeric>(
                 BinaryOpKind::Min => extreme(&l, &r, false),
                 // APL's residue: B - A × ⌊B ÷ A⌋, so the result takes the
                 // sign of A, and 0 | B is B.
-                BinaryOpKind::Residue => {
-                    let quotient = r.div(&l).floor();
-                    let remainder = r.sub(&l.mul(&quotient));
-                    S::select(&l.compare(&zero, Compare::Eq), &r, &remainder)
-                }
+                BinaryOpKind::Residue => l.residue(&r),
             })
         }
     }

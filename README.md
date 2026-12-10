@@ -111,142 +111,51 @@ when to call it and where its results go.
 
 ### Write the computation
 
-**Grids.** A program declares spaces with shapes of any rank and writes flows
-over them, whole. Several inputs, several intermediates; a caller may read any
-intermediate or leave it to the kernel. Shapes are fixed at compile time, so
-every read has a known place and every buffer a known size.
+- **Neighbourhoods** — `▷ ▽` read the cell before and after on any axis, `⌽`
+  wraps (a periodic boundary), `↑ ↓` take a window, `⍳` gives each cell's
+  coordinate.
+- **Reductions** — `◇+ ◇× ◇> ◇<` collapse an axis, `◈` runs along it; with
+  `□` (broadcast) any fold is an inner product: `◇+1 (A × B)` multiplies
+  matrices, `◇<1 (D + E)` is a step of shortest paths.
+- **Lookups** — `I ⌷ X` reads X where I says: tables, colour maps,
+  permutations.
+- **Iteration** — `expr ⇒ X` repeats until nothing moves by more than `𝜏`:
+  Jacobi, diffusion, distance fields, cellular automata.
+- **State along a stream** — `⍀0 XS → X { flows }` runs the flows once per
+  item, carrying state: filters, detectors, state machines
+  ([examples/cusum.rho](examples/cusum.rho)).
+- **Order** — `⍋ ⍒` grade a line; `(⍒X) ⌷ X` sorts, `K ↑` that keeps the K
+  largest.
+- **Choice** — `◐ C A B` takes A where C holds, B elsewhere, untouched: a NaN
+  on the side not taken goes nowhere.
+- **Functions** — `name:{ params body }`, called prefix or infix, at any
+  shape.
+- **Numbers** — f64 and f32, fixed point `W.F` in a circuit; integers below
+  2^53 exact. `?X` is randomness without state: the same numbers on any
+  thread count, PC or circuit.
 
-**Neighbourhoods.** `▷` and `▽` read the cell before and after along any axis,
-zero at the edge; `⌽` rotates, so a periodic boundary is one glyph; `↑` `↓`
-take a window or a tail; `⍳` is each cell's coordinate, so masks, windows,
-distances from a centre and Vandermonde matrices are one expression.
+### Run it
 
-**Reductions.** `◇+ ◇× ◇> ◇<` collapse an axis, `◈` runs along it. Any fold
-over any operation is an inner product: `◇+1 (A × B)` is a matrix product,
-`◇<1 (D + E)` a min-plus product (one step of shortest paths). `□` lifts an
-array against another: outer products, broadcasting, row and column
-normalisation.
-
-**Reads the data decides.** `I ⌷ X` reads X at the positions the cells of I
-name: lookup tables, colour maps, resampling, permutations.
-
-**Iteration.** `expr ⇒ X` sweeps until no cell moves by more than `𝜏` or the
-cap is reached, and the kernel reports which: Jacobi relaxation, diffusion,
-distance fields, cellular automata, power iteration. Every round reads a
-finished grid.
-
-**State carried along an axis.** `⍀0 XS → X { flows }` runs the flows once
-for each item of XS, in order: a filter's state, a detector's alarm, a
-running estimate that is not a sum. A space the body writes that was there
-before is carried from item to item and left with the last item's value; a
-space it writes first is the item's own, and when the program reads it
-after the walk it holds every item's value, laid along the walked axis.
-`◈` is the walk whose step is `+ × ⌈ ⌊`; `⍀` takes any flows, so a state
-machine, a decay that stops while an alarm is up, or a sum capped from both
-sides is written as it is meant ([examples/cusum.rho](examples/cusum.rho)).
-
-**Order.** `⍋X` and `⍒X` grade each line along an axis: the positions that
-put it in rising or falling order, stably, a NaN after every number either
-way. With `⌷` a grade sorts — `(⍒X) ⌷ X` — and with `↑` it selects: the K
-largest of a line are `K ↑` that.
-
-**Choice.** `◐ C A B` (ASCII `<?>`) is A's cell where C holds and B's where it does
-not, each passed through untouched, so an infinity or a NaN on the side not
-taken goes nowhere — where `(C × A) + ((1 - C) × B)` would make it a NaN.
-C is read as `ind` reads it: a comparison written there is its truth, also
-where the left side is zero; any other value holds where it is not zero. A
-comparison stored in a space first is its mask, not its truth: store
-`ind (A > B)` to keep the truth.
-
-**Functions.** `name:{ params body }` with an expression or a body of flows,
-called prefix (`smooth INPUT`) or, for two arguments, infix (`A mix B`).
-Expanded at compile time and usable at any shape; a body inside `⇒` runs
-every round.
-
-**Numbers.** f64 and f32 in a kernel or JAX, fixed point `W.F` in a circuit.
-
-**Exact integers.** Whole numbers below 2^53 are exact in f64, so counting,
-histograms and modular arithmetic (`q | X`) give exact results; the
-differential test runs integer programs modulo a prime on every push.
-
-**Repeatable randomness.** `?X` hashes each cell to a number in [0, 1) with
-no state, so a coordinate is a seed: a Monte Carlo run gives the same numbers
-on one thread or sixteen, on a PC or in a circuit.
-
-### Run it as a native kernel
-
-- **One command to a shared library** with a C ABI: `rhoc program.rho`.
-  Every space has a pointer slot (`rho_kernel_exec_spaces`), and the
-  kernel's metadata lists each space's name, shape and role in JSON.
-- **Run from the command line** without writing any C: `--run INPUT=in.bin`
-  reads inputs from raw doubles or text, and `--write` saves any space,
-  intermediates included.
-- **Call from Python.** `rho.Kernel("(▷INPUT + ▽INPUT) / 2.0 → =")` is a
-  kernel written once and compiled for each shape it is called with,
-  cached on disk; `RhoEngine` wraps any compiled kernel and checks buffer
-  lengths; `@rho.compile` turns a docstring into a kernel.
-- **Fast by construction.** Flows that read each other cell for cell are
-  fused into one sweep; every sweep is vectorised to the target's width and
-  split across threads, and the bits are the same at any thread count and
-  any vector width.
-- **Safe to call from anywhere.** A kernel sets the floating-point mode it
-  needs on entry and restores the caller's on exit, so the bits do not
-  depend on a rounding mode or flush-to-zero the caller left set. The
-  metadata says whether two threads may call it at once.
-- **Zero-copy.** `&[0x…]` or `--bind` binds a space to a fixed address for
-  memory-mapped data: `rho_kernel_exec` runs against it with no copy.
-- **For other machines.** `--target aarch64-linux-gnu --emit-static` builds a
-  static library for 64-bit ARM, and `--symbol-prefix` renames its symbols
-  so several kernels link into one program.
-
-### Put it in JAX
-
-`--emit-jax m.py` writes a module for CPU, GPU and TPU through XLA: `jit` and
-`vmap` apply, `grad` works through programs without `⇒`, a `⇒` is a
-`while_loop` and a walk a `lax.scan`. It returns every space the program
-writes, with the sweeps a `⇒` took and whether it settled.
-
-### Make it a circuit
-
-- **A streaming pipeline, one cell per clock,** in SystemVerilog, with a
-  Verilator harness written next to it: `--emit-sv dir`.
-- **Synthesisable fixed point.** `--fixed 32.16` makes every cell a
-  two's-complement number that Yosys and nextpnr build: a 16×16 stencil is
-  401 LUT4 at 75.8 MHz on an iCE40, a 48-cell Jacobi loop 642 LUT4 and 3
-  block RAMs at 89 MHz on an ECP5.
-- **The whole language, as hardware.** Shifts become line buffers, folds
-  accumulators, a `⇒` a loop over block RAM, a broadcast or a `⌷` a memory
-  read back at the computed place, a walk one round per item, a grade a
-  ranking stage, `◐` a multiplexer — and a space read under two lifts, the
-  table of every pair, one memory with two read ports.
-- **See what it costs before synthesis.** `--explain` lists the stages, the
-  products and dividers (a division by a constant becomes a multiplication
-  by its magic number), and the replay memories in bits; `--fuse` trades
-  stages for a longer path.
-- **Plug it into a system.** The interface is clock, reset, `in_valid`, the
-  inputs, `out_valid`, `OUTPUT`: an HDL such as Bluespec calls it per frame
-  and decides when and where.
+- **Native kernel** — `rhoc program.rho` gives a `.so` with a C ABI; `--run`
+  and `--write` run it from the command line; `rho.Kernel(...)` calls it from
+  Python at any shape. Fused, vectorised and threaded, with the same bits at
+  any thread count; a static library for aarch64 with `--target`.
+- **JAX** — `--emit-jax` for CPU, GPU and TPU: `jit`, `vmap`, `grad`.
+- **Circuit** — `--emit-sv dir --fixed 32.16`: a pipeline of one cell per clock,
+  with its Verilator harness, synthesised by Yosys and nextpnr (642 LUT4 at
+  89 MHz on an ECP5 for a 48-cell Jacobi loop). `--explain` shows the
+  stages, multipliers and memories before synthesis.
 
 ### Check it
 
-- **Mistakes caught before running.** An undeclared space, a shape that does
-  not fit, a missing output: refused with the line it is on.
-- **Claims proved at compile time.** `! (OUTPUT >= 0)` is checked by
-  interval arithmetic that models binary64 rounding: proved, refuted with
-  the range it found, or reported as open.
-- **Secrets kept out of timing.** `--constant-time` refuses any division by
-  a variable, transcendental, `⇒`, or `⌷` at a secret position; `--public`
-  names the tables that may be indexed; `rho_kernel_zeroize` wipes what a
-  call leaves behind.
-- **Errors that tell you how to write it.** A refused line gets a hint when
-  it looks like another notation's habit — APL's `+/`, NumPy's `np.sum(X)`,
-  an index `X[i+1]`, an assignment — and every hint shown has already been
-  parsed and shape-checked by the compiler. In English or Japanese
-  (`--lang ja`).
-- **Proofs in Lean.** `--emit-lean` writes the integer functions of a
-  program as Lean 4 definitions, to prove things about them.
-- **Reproducible builds.** The same source gives the same LLVM IR, byte for
-  byte, checked on every push.
+- **Before running** — undeclared spaces and shape mismatches are refused
+  with their line; `! (expr)` is proved by interval arithmetic that models
+  binary64 rounding.
+- **Secrets** — `--constant-time` refuses anything whose timing follows the
+  data.
+- **Hints** — a line written in another notation's habit (APL's `+/`,
+  NumPy's `np.sum`, `X[i+1]`) gets the ρ way, in English or Japanese.
+- **Proofs** — `--emit-lean` writes the integer functions as Lean 4.
 
 ## Quick start
 

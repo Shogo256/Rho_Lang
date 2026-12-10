@@ -128,9 +128,7 @@ array against another: outer products, broadcasting, row and column
 normalisation.
 
 **Reads the data decides.** `I ⌷ X` reads X at the positions the cells of I
-name: lookup tables, colour maps, resampling, permutations. `?X` hashes each
-cell to a number in [0, 1) with no state, so a coordinate is a seed and a
-Monte Carlo run gives the same numbers on any thread count.
+name: lookup tables, colour maps, resampling, permutations.
 
 **Iteration.** `expr ⇒ X` sweeps until no cell moves by more than `𝜏` or the
 cap is reached, and the kernel reports which: Jacobi relaxation, diffusion,
@@ -165,21 +163,15 @@ called prefix (`smooth INPUT`) or, for two arguments, infix (`A mix B`).
 Expanded at compile time and usable at any shape; a body inside `⇒` runs
 every round.
 
-**Numbers.** f64, f32, and fixed point `W.F` for circuits. Integers below
-2^53 are exact in f64, so modular arithmetic (`q | X`) and counting are exact.
-
-**Checks before running.** Undeclared spaces, shape mismatches and a missing
-output are refused with a line. `! (expr)` is checked by interval arithmetic
-that models binary64 rounding, so a claim that only holds over the reals is
-not accepted.
+**Numbers.** f64 and f32 in a kernel or JAX, fixed point `W.F` in a circuit.
 
 **Exact integers.** Whole numbers below 2^53 are exact in f64, so counting,
 histograms and modular arithmetic (`q | X`) give exact results; the
 differential test runs integer programs modulo a prime on every push.
 
-**Repeatable randomness.** `?X` is a hash of the cell, not a generator with
-state: the same program gives the same random numbers on one thread or
-sixteen, on a PC or in a circuit.
+**Repeatable randomness.** `?X` hashes each cell to a number in [0, 1) with
+no state, so a coordinate is a seed: a Monte Carlo run gives the same numbers
+on one thread or sixteen, on a PC or in a circuit.
 
 ### Run it as a native kernel
 
@@ -237,7 +229,8 @@ writes, with the sweeps a `⇒` took and whether it settled.
 
 ### Check it
 
-- **Claims proved at compile time.** `! (OUTPUT >= 0)` is checked by
+- **Mistakes caught before running.** An undeclared space, a shape that does
+  not fit, a missing output: refused with the line it is on.- **Claims proved at compile time.** `! (OUTPUT >= 0)` is checked by
   interval arithmetic that models binary64 rounding: proved, refuted with
   the range it found, or reported as open.
 - **Secrets kept out of timing.** `--constant-time` refuses any division by

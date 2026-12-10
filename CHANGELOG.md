@@ -11,7 +11,7 @@ reference interpreter used the same formula, so the circuit agreed with it
 and the random programs did not show it; found by BPU. Both now take the
 residue of the raw integers, which is exact because the two values carry
 the same 2^F: the remainder toward zero, moved by A when its sign is not
-A's. In the circuit that is one divider of the cell's width and no
+A's. In the circuit that is one divider and no
 multiplier. Floating point is unchanged. The test holds the reference and
 the circuit to answers written out by hand.
 

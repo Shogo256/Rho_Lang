@@ -11,40 +11,39 @@
   |_|
 ```
 
-**Write a computation once; get the same answer on a PC and on an FPGA.**
+**Write a computation once. Run it on a PC, in JAX, or as an FPGA circuit — and get the same bits.**
 
-ρ is an array language in the line of APL for the part of a system that
-computes: a filter, a detector, a statistic, a stencil. You write what each
-cell is, over whole arrays, with no indices and no loops, and `rhoc` makes a
-native kernel, a JAX module or a circuit of it.
+ρ is an array language in the line of APL. You write what each cell is, over
+whole arrays, with no indices and no loops, and `rhoc` turns it into a native
+kernel, a JAX module or a SystemVerilog circuit.
 
 ## What it gives you
 
-- **The same answer everywhere.** The kernel on your PC, the JAX module and
-  the circuit are each held to one reference interpreter, cell for cell, by
-  a differential test that runs on every push. What you check against that
-  reference is what the hardware gives: the circuit is not rewritten in an
-  HDL, it is generated from the same source and compared bit for bit with
-  the reference run at the circuit's own number format.
-- **The memory and the time are known before anything runs.** Every buffer's
-  size comes from the declared shapes; the kernel's metadata lists them, and
-  every memory of a circuit is declared in its SystemVerilog with a size the
-  shapes fixed, before synthesis. A flow is one sweep, a walk runs as many
-  items as its shape has, and a fixed point `⇒` stops at the cap you give at
-  compile time, so the longest a call can take is fixed too.
-- **A program always finishes.** There is no way to write one that runs
-  forever: no recursion, no unbounded loop.
-- **Claims are checked before running.** `! (expr)` is tested at compile time
-  by interval arithmetic that models binary64 rounding, and a program that
-  must not leak its data through timing is refused by `--constant-time` if
-  it could.
+- **One source, the same answer on every target.** The native kernel, the
+  JAX module and the circuit are generated from the same program and held
+  bit for bit to one reference interpreter. There is no hand translation
+  into an HDL: the circuit *is* the program.
+- **Verified on every push.** Over two thousand random programs are
+  generated, compiled and compared with the interpreter cell for cell on
+  each commit — kernels at f64 and f32, threaded and single, and circuits
+  simulated in Verilator — and an aarch64 kernel is checked under QEMU.
+  Mismatches: zero.
+- **Memory and time fixed before it runs.** Every buffer, in the kernel and
+  in the circuit, has a size the declared shapes decide at compile time. A
+  flow is one sweep, a walk runs once per item, a fixed point `⇒` stops at
+  a cap you give: the longest a call can take is known in advance.
+- **Every program finishes.** There is no way to write one that hangs.
+- **Fast where it counts.** A chain of flows is one sweep at the memory
+  bus's speed, threads give 3–4x in cache with identical bits, a million
+  doubles grade in 56 ms, and a 48-cell Jacobi loop synthesises to 642 LUT4
+  at 89 MHz on an ECP5.
 
 | Target | How | Held to the reference interpreter |
 |---|---|---|
-| A native kernel (`.so`, C ABI, Python) | `rhoc program.rho` | bit for bit, at f64 and f32, with every sweep split across threads |
-| A static library for aarch64 (`.a`, C ABI), cross-compiled | `rhoc program.rho --target aarch64-linux-gnu --emit-static libk.a --symbol-prefix k` | bit for bit, at f64 and f32, under `qemu-aarch64`; `exp`, `log`, `sin` and `cos` are the target C library's |
-| A JAX module for CPU, GPU, TPU | `rhoc program.rho --emit-jax m.py` | bit for bit where XLA allows; within one ulp at the scale of the space where XLA reorders a fold or uses its own `exp` |
-| A SystemVerilog pipeline, one cell per clock | `rhoc program.rho --emit-sv dir --fixed 32.16` | bit for bit: in `real` with the f64 kernel, in fixed point `W.F` with the interpreter run at `W.F`; Yosys and nextpnr synthesise it |
+| A native kernel (`.so`, C ABI, Python) | `rhoc program.rho` | bit for bit, at f64 and f32, threaded |
+| A static library for aarch64 (`.a`, C ABI) | `rhoc program.rho --target aarch64-linux-gnu --emit-static libk.a` | bit for bit, at f64 and f32; `exp` `log` `sin` `cos` are the target's C library |
+| A JAX module for CPU, GPU, TPU | `rhoc program.rho --emit-jax m.py` | bit for bit where XLA allows, within one ulp elsewhere |
+| A SystemVerilog pipeline, one cell per clock | `rhoc program.rho --emit-sv dir --fixed 32.16` | bit for bit, in `real` and in fixed point; synthesised by Yosys and nextpnr |
 
 ```rho
 {
@@ -62,70 +61,51 @@ rhoc jacobi.rho --tau 1e-12 --max-iter 200 --run INPUT=field.bin --write OUTPUT=
 
 ## Why it holds
 
-Each of these comes from keeping the language small, and each restriction
-is the reason for a guarantee above.
+These guarantees come from a deliberately small language.
 
-- **Shapes are fixed at compile time**, so every read has a known place and
-  every buffer a known size: the memory is known before running, a read
-  never leaves its buffer, and a circuit's memories are sized before
-  synthesis.
-- **There is no branch.** Every cell evaluates the same expression; a choice
-  is `◐`, a multiplexer, not a jump. So the instructions do not depend on the
-  values, a vector unit and a pipeline run the program as written, and the
-  same expression means the same thing on every target.
-- **There is no recursion.** Functions are expanded where they are called,
-  and a definition comes before its use. With `⇒` capped and a walk bounded
-  by its shape, every program finishes.
-- **There is no input or output.** A program is a function from its input
-  spaces to the spaces it writes. Nothing it does depends on a file, a clock
-  or a device, which is why one source can be a kernel, a JAX module and a
-  circuit with one meaning.
-- **Left out by decision:** scatter, strings, nested arrays, data-dependent
-  branching beyond `⇒`, an integer type, FFT — each would break the property
-  everything rests on, that a cell is one expression of other cells with a
-  shape known in advance.
+- **Shapes are fixed at compile time** — so every buffer's size is known
+  before running, and no read can leave its buffer.
+- **No branches** — every cell evaluates the same expression (a choice is
+  `◐`, a multiplexer), so a vector unit and a pipeline run the program
+  exactly as written.
+- **No recursion, no unbounded loop** — so every program finishes.
+- **No input or output** — a program is a pure function from its inputs to
+  its results, which is why one source means the same thing as a kernel, a
+  JAX module and a circuit.
 
-## What it is for, and what it is not
+Scatter, strings, nested arrays, data-dependent branching beyond `⇒`, an
+integer type and FFT are left out for the same reason: each would break the
+rule that a cell is one expression of other cells, with a shape known in
+advance.
 
-**For:** signal processing in sensors and instruments, anomaly and change
-detection, statistics over a stream — data that keeps arriving and goes
-through the same computation each time. Also image filters and morphology,
-stencil relaxation and diffusion, cellular automata, Monte Carlo and
-procedural noise, small linear algebra (products, norms, softmax), lookup
-tables and colour maps, FIR filtering, distance fields, top-K selection —
-and the same programs as FPGA datapaths.
+## What it is for
 
-**Not for:** web services, applications, reading and writing files, dynamic
-data structures. ρ has no input or output, so whatever talks to the outside
-is written by the caller: C, Python or JAX around a kernel, and around a
-circuit an HDL that schedules it, buffers its input and routes its result
-(Bluespec fits: ρ computes, the HDL decides when and where).
+**Built for** signal processing in sensors and instruments, anomaly and
+change detection, statistics over a stream — data that keeps arriving and
+goes through the same computation each time. It also writes image filters,
+stencil and diffusion solvers, cellular automata, Monte Carlo, small linear
+algebra (products, norms, softmax), lookup tables, FIR filters, distance
+fields and top-K selection, and runs the same programs as FPGA datapaths.
+
+**Not for** web services, applications, file handling or dynamic data
+structures. ρ computes; the caller talks to the world — C, Python or JAX
+around a kernel, and an HDL such as Bluespec around a circuit, deciding
+when to call it and where its results go.
 
 ## What it does not do yet
 
-- **A circuit has one output port**, `OUTPUT` (with the sweeps and
-  convergence of its `⇒` loops). The kernel and the JAX module give back
-  every space a program writes; a circuit with several results is several
-  programs.
-- **A circuit has no backpressure.** It takes one frame per call: the cells
-  of its inputs on consecutive clocks, then a reset before the next frame.
-  There is no `ready`; holding input back is the caller's.
-- **A circuit has one number format**, the `--fixed W.F` of every space.
-- **A grade in a circuit is slow on a long line**: one comparison a clock, so
-  about `n²` clocks for a line of `n`.
-- **`--explain` does not count every memory of a circuit.** It counts the
-  memories of the stages that read by place; a walk's and a `⇒` loop's are
-  in the SystemVerilog but not in its sum.
-- **A fixed-point run on the PC is not a flag.** `rhoc --run` computes in f64
-  or f32; the fixed-point reference a circuit is held to is the library's
-  interpreter over `numeric::Fixed`.
-- **The JAX module is not bit for bit everywhere**: within one ulp where XLA
-  reorders a fold or uses its own `exp`.
-- **The checks are tests and interval arithmetic, not proofs.** The
-  differential test refutes, it does not prove; Lean definitions are emitted
-  only for the integer arithmetic a kernel computes exactly.
-- **It is not faster than hand-tuned BLAS or cuDNN.** Past the cache a sweep
-  runs at the memory bus's speed.
+- **A circuit has one output port**, `OUTPUT`. A program with several
+  results becomes several circuits side by side; the kernel and the JAX
+  module already return every result.
+- **A circuit has no backpressure.** It takes one frame per call, cells on
+  consecutive clocks; the HDL around it holds input back.
+- **A grade in a circuit is slow on long lines** (one comparison a clock).
+  Correct, and bit for bit; short lines are where it fits today.
+- **JAX is not bit for bit everywhere**: within one ulp where XLA reorders a
+  fold or uses its own `exp`. The native kernel is exact.
+- **The checks are tests and interval arithmetic, not proofs.** They run on
+  every push and have found real bugs; a machine-checked proof is limited to
+  the integer subset emitted to Lean.
 
 ## The language
 

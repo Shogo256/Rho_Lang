@@ -4420,6 +4420,67 @@ fn test_a_grade_is_a_ranking_stage_of_the_circuit() {
     assert_eq!(run.output, expected);
 }
 
+/// One space read under two lifts at once, the pairs table N×N: the
+/// circuit captures it once and reads it at two places a cell.
+#[test]
+fn test_a_space_read_under_two_lifts_is_one_memory_read_twice_in_the_circuit() {
+    if !verilator_available() {
+        eprintln!("verilator not found: circuit test skipped");
+        return;
+    }
+    use rho_lang::codegen::sv::Numbers;
+    use rho_lang::numeric::Fixed;
+    type Q = Fixed<32, 16>;
+    let differences = "{\n    INPUT:◯ □ 7\n    ((□1 INPUT) - (□0 INPUT)) → =\n}";
+    let ranks = "{\n    INPUT:◯ □ 7\n    (ind ((□1 INPUT) > (□0 INPUT))) → GT\n    (◇+1 GT) → =\n}";
+    let kernel = "{\n    INPUT:◯ □ 7\n    (((□1 INPUT) - (□0 INPUT)) ^ 2.0) → D2\n    (◐ (D2 < 1.0) (1.0 - D2) 0.0) → =\n}";
+    let computed = "{\n    INPUT:◯ □ 7\n    ((□1 (INPUT × 2.0)) + (□0 (abs INPUT))) → =\n}";
+    let three = "{\n    INPUT:◯ □ 3 4\n    (◇+1 INPUT) → R\n    (((□1 R) × (□0 R)) - ((□1 R) ⌊ (□0 (R × R)))) → =\n}";
+    let line: Vec<f64> = vec![0.5, -1.25, 2.0, 0.5, -0.75, 1.5, 0.0];
+    let grid: Vec<f64> = (0..12).map(|i| ((i * 5) % 7) as f64 * 0.5 - 1.0).collect();
+    type Spaces = Vec<(&'static str, Vec<usize>, Vec<f64>)>;
+    let cases: [(&str, &str, Spaces); 5] = [
+        ("differences", differences, vec![("INPUT", vec![7], line.clone())]),
+        ("ranks", ranks, vec![("INPUT", vec![7], line.clone())]),
+        ("kernel", kernel, vec![("INPUT", vec![7], line.clone())]),
+        ("computed", computed, vec![("INPUT", vec![7], line.clone())]),
+        ("three", three, vec![("INPUT", vec![3, 4], grid.clone())]),
+    ];
+    for (name, source, inputs) in &cases {
+        let block = parse_rho_program(source).unwrap();
+        let options = Options { tau: 1e-6, max_sweeps: 1 };
+        for numbers in [Numbers::Real, Numbers::Fixed { width: 32, frac: 16 }] {
+            let meant: Vec<f64> = match numbers {
+                Numbers::Real => {
+                    let mut env: Env<f64> = Env::new();
+                    for (n, shape, data) in inputs {
+                        env.insert(n.to_string(), Grid::from(shape.clone(), data.clone()));
+                    }
+                    interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.clone()
+                }
+                Numbers::Fixed { .. } => {
+                    let mut env: Env<Q> = Env::new();
+                    for (n, shape, data) in inputs {
+                        env.insert(n.to_string(), Grid::from(shape.clone(), data.iter().map(|v| Q::from_f64(*v)).collect()));
+                    }
+                    interpret_with(&block, &env, &options).unwrap()["OUTPUT"].cells.iter().map(|c| c.to_f64()).collect()
+                }
+            };
+            let circuit = rho_lang::codegen::sv::emit(&block, options.tau, None, numbers).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let dir = format!("target/sv_lifts_{name}_{}", if matches!(numbers, Numbers::Real) { "real" } else { "fixed" });
+            let feed: Vec<Vec<f64>> = circuit.inputs.iter().map(|(n, _)| inputs.iter().find(|(m, _, _)| m == n).unwrap().2.clone()).collect();
+            let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new(&dir), &feed).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(bits(&run.output), bits(&meant), "{name} {numbers:?}: circuit vs interpreter\n{}", circuit.module);
+        }
+    }
+    // The differences are the table itself: row i, column j is x_i - x_j.
+    let block = parse_rho_program(differences).unwrap();
+    let circuit = rho_lang::codegen::sv::emit(&block, 0.0, None, Numbers::Real).unwrap();
+    let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new("target/sv_lifts_table"), std::slice::from_ref(&line)).unwrap();
+    let table: Vec<f64> = line.iter().flat_map(|a| line.iter().map(move |b| a - b)).collect();
+    assert_eq!(run.output, table);
+}
+
 /// A walk in the circuit: a loop of one round per item, the item and the
 /// carried spaces streamed through the body's stages each round, what the
 /// body leaves written back, a kept space's cells into its history. Held

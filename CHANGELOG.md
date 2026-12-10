@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+A space read under two lifts at once in the circuit. `(□1 X) - (□0 X)`,
+the table of every pair, was refused by `--emit-sv`: a read by place was
+looked up by the space's name, so a space had one lift in a stage. It is now
+looked up by the name and its lifts together: the replay captures the space
+once and reads its memory at one place a cell for each lift, two read ports
+for the pair, which a block RAM has; the same under a lift of a computed
+value, `□1 (X × 2.0)` against `□0 X`. Pair tables, counts of
+comparisons (a rank as `◇+1 (ind ((□1 X) > (□0 X)))`) and kernels built on
+the differences are held to the interpreter bit for bit, in `real` and in
+fixed point.
+
 ## 1.6.0 — 2026-12-10
 
 A choice. `◐ C A B` (ASCII `<?> C A B`) is A's cell where C holds and B's

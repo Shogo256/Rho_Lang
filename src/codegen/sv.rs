@@ -421,22 +421,16 @@ fn is_tau(name: &str) -> bool {
     name == "𝜏" || name == "τ"
 }
 
-/// How each space is read: the lifts around it, which must be the same at
-/// every read; a shift or `⍳` cannot read a lifted space.
-fn usage(expr: &Expr, line: usize, lifts: &mut Vec<usize>, out: &mut BTreeMap<String, Vec<usize>>) -> Result<()> {
+/// How each space is read: every set of lifts around a read of it, one
+/// read of the replay's memory each; a shift or `⍳` cannot read a lifted
+/// space.
+fn usage(expr: &Expr, line: usize, lifts: &mut Vec<usize>, out: &mut BTreeMap<String, BTreeSet<Vec<usize>>>) -> Result<()> {
     match expr {
         Expr::Var(name) => {
             if is_tau(name) {
                 return Ok(());
             }
-            match out.get(name) {
-                Some(seen) if *seen != *lifts => {
-                    return Err(unsupported(&format!("`{name}` read with two different lifts"), line))
-                }
-                _ => {
-                    out.insert(name.clone(), lifts.clone());
-                }
-            }
+            out.entry(name.clone()).or_default().insert(lifts.clone());
         }
         Expr::Lift { axis, operand } => {
             lifts.push(*axis);
@@ -546,7 +540,7 @@ struct Lowering<'a> {
     line: usize,
     numbers: Numbers,
     /// Spaces read by place out of a memory rather than from a stream.
-    broadcast: &'a BTreeMap<String, BroadcastRead>,
+    broadcast: &'a BTreeMap<(String, Vec<usize>), BroadcastRead>,
     /// The parts that compute something, in the order lowered, each once,
     /// and where each is in that list.
     parts: RefCell<Vec<String>>,
@@ -617,7 +611,7 @@ impl Lowering<'_> {
         Ok(match expr {
             Expr::Number(v) => self.numbers.lit(*v),
             Expr::Var(name) if is_tau(name) => self.numbers.lit(self.tau),
-            Expr::Var(name) => match self.broadcast.get(name) {
+            Expr::Var(name) => match self.broadcast.get(&(name.clone(), lifts.to_vec())) {
                 Some(read) => format!("{}[{}]", read.memory, self.place(read)),
                 None => {
                     let (_, _, _, _, centre) = &self.chains[name];
@@ -761,20 +755,20 @@ impl Lowering<'_> {
                 operand,
             } if comparison(operand).is_some() => {
                 let (sym, lhs, rhs) = comparison(operand).unwrap();
-                let (l, r) = (self.lower(lhs)?, self.lower(rhs)?);
+                let (l, r) = (self.lower_with(lhs, lifts)?, self.lower_with(rhs, lifts)?);
                 format!("(({l} {sym} {r}) ? {} : {})", self.numbers.lit(1.0), self.numbers.lit(0.0))
             }
             // A multiplexer: the value chosen passes through as it was.
             Expr::Pick { mask, then, other } => {
                 let holds = match comparison(mask) {
-                    Some((sym, lhs, rhs)) => format!("({} {sym} {})", self.lower(lhs)?, self.lower(rhs)?),
-                    None => format!("({} != {})", self.lower(mask)?, self.numbers.lit(0.0)),
+                    Some((sym, lhs, rhs)) => format!("({} {sym} {})", self.lower_with(lhs, lifts)?, self.lower_with(rhs, lifts)?),
+                    None => format!("({} != {})", self.lower_with(mask, lifts)?, self.numbers.lit(0.0)),
                 };
-                let (t, o) = (self.lower(then)?, self.lower(other)?);
+                let (t, o) = (self.lower_with(then, lifts)?, self.lower_with(other, lifts)?);
                 format!("({holds} ? {t} : {o})")
             }
             Expr::Builtin { op, operand } => {
-                let x = self.lower(operand)?;
+                let x = self.lower_with(operand, lifts)?;
                 let fixed = matches!(self.numbers, Numbers::Fixed { .. });
                 match op {
                     BuiltinOp::Exp | BuiltinOp::Log | BuiltinOp::Sqrt | BuiltinOp::Sin | BuiltinOp::Cos if fixed => {
@@ -795,8 +789,8 @@ impl Lowering<'_> {
                 }
             }
             Expr::BinaryOp { op, lhs, rhs } => {
-                let l = self.lower(lhs)?;
-                let r = self.lower(rhs)?;
+                let l = self.lower_with(lhs, lifts)?;
+                let r = self.lower_with(rhs, lifts)?;
                 let fixed = matches!(self.numbers, Numbers::Fixed { .. });
                 let bin = |f: &str, sym: &str, a: &str, b: &str| {
                     if fixed {
@@ -1281,7 +1275,7 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
                     all_spaces(e, &mut srcs);
                 }
                 srcs.retain(|s| !made_inside.contains(s));
-                let mut lifts_of: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                let mut lifts_of: BTreeMap<String, BTreeSet<Vec<usize>>> = BTreeMap::new();
                 usage(src, line, &mut Vec::new(), &mut lifts_of)?;
                 for (e, _) in &body {
                     usage(e, line, &mut Vec::new(), &mut lifts_of)?;
@@ -1298,7 +1292,7 @@ fn emit_block(block: &ToposBlock, tau: f64, cap: Option<usize>, numbers: Numbers
                     if renamed.contains_key(s) {
                         continue;
                     }
-                    let streamed = shapes.get(s) == Some(&shape) && lifts_of.get(s).is_none_or(|l| l.is_empty());
+                    let streamed = shapes.get(s) == Some(&shape) && lifts_of.get(s).is_none_or(|ls| ls.contains(&Vec::new()));
                     if !streamed && s != target {
                         continue;
                     }
@@ -2019,14 +2013,14 @@ fn plan_stage(
     if srcs.is_empty() {
         return Err(unsupported("a flow with no space in it", line));
     }
-    let mut lifts_of: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut lifts_of: BTreeMap<String, BTreeSet<Vec<usize>>> = BTreeMap::new();
     usage(src, line, &mut Vec::new(), &mut lifts_of)?;
     let mut by_place: BTreeSet<String> = BTreeSet::new();
     turned(src, &mut by_place);
     // Main sources have the result's shape and stream; broadcast ones are
     // read by place; a space a turn reads is captured whole.
     let mut main: Vec<String> = Vec::new();
-    let mut broadcast: BTreeMap<String, BroadcastRead> = BTreeMap::new();
+    let mut broadcast: BTreeMap<(String, Vec<usize>), BroadcastRead> = BTreeMap::new();
     let mut whole: Vec<String> = Vec::new();
     for s in &srcs {
         if by_place.contains(s) && !lifts_of.contains_key(s) {
@@ -2049,29 +2043,33 @@ fn plan_stage(
                 line,
             });
         }
-        let lifts = lifts_of.get(s).cloned().unwrap_or_default();
-        if lifts.is_empty() && source_shape == shape {
-            main.push(s.clone());
-            continue;
+        // A space read under several lifts is captured once and read at
+        // as many places a cell, one for each.
+        let every = lifts_of.get(s).cloned().unwrap_or_else(|| BTreeSet::from([Vec::new()]));
+        for lifts in every {
+            if lifts.is_empty() && source_shape == shape {
+                main.push(s.clone());
+                continue;
+            }
+            let (view, lifted) = lifted_view(&source_shape, &lifts)
+                .ok_or_else(|| unsupported(&format!("the lift of `{s}`"), line))?;
+            let stretches = view.len() == shape.len()
+                && view.iter().zip(&shape).all(|(v, r)| v == r || *v == 1);
+            if !stretches {
+                return Err(unsupported(
+                    &format!("`{s}` viewed as {view:?} against a flow of {shape:?}"),
+                    line,
+                ));
+            }
+            broadcast.insert(
+                (s.clone(), lifts),
+                BroadcastRead {
+                    memory: format!("rpm{index}_{}", ident(s)),
+                    source_shape: source_shape.clone(),
+                    lifted,
+                },
+            );
         }
-        let (view, lifted) = lifted_view(&source_shape, &lifts)
-            .ok_or_else(|| unsupported(&format!("the lift of `{s}`"), line))?;
-        let stretches = view.len() == shape.len()
-            && view.iter().zip(&shape).all(|(v, r)| v == r || *v == 1);
-        if !stretches {
-            return Err(unsupported(
-                &format!("`{s}` viewed as {view:?} against a flow of {shape:?}"),
-                line,
-            ));
-        }
-        broadcast.insert(
-            s.clone(),
-            BroadcastRead {
-                memory: format!("rpm{index}_{}", ident(s)),
-                source_shape,
-                lifted,
-            },
-        );
     }
     let origins: BTreeSet<Origin> = main.iter().map(|s| streams[s].origin.clone()).collect();
     let base = main.iter().map(|s| streams[s].latency).max().unwrap_or(1);
@@ -2120,8 +2118,9 @@ fn plan_stage(
             captured_main.push((alias.clone(), original));
             renamed.insert(s.clone(), alias);
         }
-        let captured_broadcast: Vec<(String, Stream)> = broadcast
-            .keys()
+        let read_by_place: BTreeSet<&String> = broadcast.keys().map(|(s, _)| s).collect();
+        let captured_broadcast: Vec<(String, Stream)> = read_by_place
+            .into_iter()
             .chain(whole.iter())
             .map(|s| (s.clone(), streams[s].clone()))
             .collect();
@@ -2143,6 +2142,12 @@ fn plan_stage(
             })
             .collect();
         let timing = if renamed.is_empty() { Some(format!("rpv{index}")) } else { None };
+        // A space both streamed and read under a lift goes by its alias in
+        // the expression; its reads by place are still of its own memory.
+        broadcast = broadcast
+            .into_iter()
+            .map(|((s, lifts), read)| ((renamed.get(&s).cloned().unwrap_or(s), lifts), read))
+            .collect();
         (src, chains, timing, 1)
     } else {
         let chains: Chains = main

@@ -107,7 +107,9 @@ when to call it and where its results go.
   every push and have found real bugs; a machine-checked proof is limited to
   the integer subset emitted to Lean.
 
-## The language
+## What you can do with it
+
+### Write the computation
 
 **Grids.** A program declares spaces with shapes of any rank and writes flows
 over them, whole. Several inputs, several intermediates; a caller may read any
@@ -170,6 +172,87 @@ every round.
 output are refused with a line. `! (expr)` is checked by interval arithmetic
 that models binary64 rounding, so a claim that only holds over the reals is
 not accepted.
+
+**Exact integers.** Whole numbers below 2^53 are exact in f64, so counting,
+histograms and modular arithmetic (`q | X`) give exact results; the
+differential test runs integer programs modulo a prime on every push.
+
+**Repeatable randomness.** `?X` is a hash of the cell, not a generator with
+state: the same program gives the same random numbers on one thread or
+sixteen, on a PC or in a circuit.
+
+### Run it as a native kernel
+
+- **One command to a shared library** with a C ABI: `rhoc program.rho`.
+  Every space has a pointer slot (`rho_kernel_exec_spaces`), and the
+  kernel's metadata lists each space's name, shape and role in JSON.
+- **Run from the command line** without writing any C: `--run INPUT=in.bin`
+  reads inputs from raw doubles or text, and `--write` saves any space,
+  intermediates included.
+- **Call from Python.** `rho.Kernel("(▷INPUT + ▽INPUT) / 2.0 → =")` is a
+  kernel written once and compiled for each shape it is called with,
+  cached on disk; `RhoEngine` wraps any compiled kernel and checks buffer
+  lengths; `@rho.compile` turns a docstring into a kernel.
+- **Fast by construction.** Flows that read each other cell for cell are
+  fused into one sweep; every sweep is vectorised to the target's width and
+  split across threads, and the bits are the same at any thread count and
+  any vector width.
+- **Safe to call from anywhere.** A kernel sets the floating-point mode it
+  needs on entry and restores the caller's on exit, so the bits do not
+  depend on a rounding mode or flush-to-zero the caller left set. The
+  metadata says whether two threads may call it at once.
+- **Zero-copy.** `&[0x…]` or `--bind` binds a space to a fixed address for
+  memory-mapped data: `rho_kernel_exec` runs against it with no copy.
+- **For other machines.** `--target aarch64-linux-gnu --emit-static` builds a
+  static library for 64-bit ARM, and `--symbol-prefix` renames its symbols
+  so several kernels link into one program.
+
+### Put it in JAX
+
+`--emit-jax m.py` writes a module for CPU, GPU and TPU through XLA: `jit` and
+`vmap` apply, `grad` works through programs without `⇒`, a `⇒` is a
+`while_loop` and a walk a `lax.scan`. It returns every space the program
+writes, with the sweeps a `⇒` took and whether it settled.
+
+### Make it a circuit
+
+- **A streaming pipeline, one cell per clock,** in SystemVerilog, with a
+  Verilator harness written next to it: `--emit-sv dir`.
+- **Synthesisable fixed point.** `--fixed 32.16` makes every cell a
+  two's-complement number that Yosys and nextpnr build: a 16×16 stencil is
+  401 LUT4 at 75.8 MHz on an iCE40, a 48-cell Jacobi loop 642 LUT4 and 3
+  block RAMs at 89 MHz on an ECP5.
+- **The whole language, as hardware.** Shifts become line buffers, folds
+  accumulators, a `⇒` a loop over block RAM, a broadcast or a `⌷` a memory
+  read back at the computed place, a walk one round per item, a grade a
+  ranking stage, `◐` a multiplexer — and a space read under two lifts, the
+  table of every pair, one memory with two read ports.
+- **See what it costs before synthesis.** `--explain` lists the stages, the
+  products and dividers (a division by a constant becomes a multiplication
+  by its magic number), and the replay memories in bits; `--fuse` trades
+  stages for a longer path.
+- **Plug it into a system.** The interface is clock, reset, `in_valid`, the
+  inputs, `out_valid`, `OUTPUT`: an HDL such as Bluespec calls it per frame
+  and decides when and where.
+
+### Check it
+
+- **Claims proved at compile time.** `! (OUTPUT >= 0)` is checked by
+  interval arithmetic that models binary64 rounding: proved, refuted with
+  the range it found, or reported as open.
+- **Secrets kept out of timing.** `--constant-time` refuses any division by
+  a variable, transcendental, `⇒`, or `⌷` at a secret position; `--public`
+  names the tables that may be indexed; `rho_kernel_zeroize` wipes what a
+  call leaves behind.
+- **Errors that tell you how to write it.** A refused line gets a hint when
+  it looks like another notation's habit — APL's `+/`, NumPy's `np.sum(X)`,
+  an index `X[i+1]`, an assignment — and every hint shown has already been
+  parsed and shape-checked by the compiler. In English or Japanese
+  (`--lang ja`).
+- **Proofs in Lean.** `--emit-lean` writes the integer functions of a
+  program as Lean 4 definitions, to prove things about them.
+- **Reproducible builds.** The same source gives the same LLVM IR, byte for
+  byte, checked on every push.
 
 ## Quick start
 

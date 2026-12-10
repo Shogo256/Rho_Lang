@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.0 — 2026-12-10
 
 A space read under two lifts at once in the circuit. `(□1 X) - (□0 X)`,
 the table of every pair, was refused by `--emit-sv`: a read by place was

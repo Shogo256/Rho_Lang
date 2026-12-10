@@ -230,7 +230,8 @@ writes, with the sweeps a `⇒` took and whether it settled.
 ### Check it
 
 - **Mistakes caught before running.** An undeclared space, a shape that does
-  not fit, a missing output: refused with the line it is on.- **Claims proved at compile time.** `! (OUTPUT >= 0)` is checked by
+  not fit, a missing output: refused with the line it is on.
+- **Claims proved at compile time.** `! (OUTPUT >= 0)` is checked by
   interval arithmetic that models binary64 rounding: proved, refuted with
   the range it found, or reported as open.
 - **Secrets kept out of timing.** `--constant-time` refuses any division by

@@ -5656,12 +5656,45 @@ fn test_calls_at_once_each_have_their_own_table() {
         });
     }
 
-    // Scratch kept between calls is the kernel's one copy: such a kernel
-    // says it is not reentrant.
-    let big = parse_rho_program("{\n    INPUT:◯ □ 100 100\n    (INPUT × 2.0) → A\n    (A + (□1 (◇+1 A))) → =\n}").unwrap();
-    let ir = LlvmCodeGen::new("kept").generate_llvm_ir(&big).unwrap();
-    assert!(ir.contains("scratch kept between calls"), "{ir}");
-    assert!(ir.contains("reentrant\\22:false"), "{ir}");
+    // Scratch kept between calls is lent to one call at a time; a call
+    // that overlaps it gets its own. A kernel with kept scratch, eight
+    // threads at once through two entrypoints, gets what a call alone gets.
+    let big = parse_rho_program("{\n    INPUT:◯ □ 128 128\n    (INPUT × 2.0) → A\n    ((▷0 A + ▽0 A + ▷1 A + ▽1 A) × 0.25) → B\n    ((▷0 B + ▽0 B) + (□1 (◇+1 B))) → =\n}").unwrap();
+    let mut codegen = LlvmCodeGen::new("kept");
+    let ir = codegen.generate_llvm_ir(&big).unwrap();
+    assert!(ir.contains("[A_buf] 16384 cells -> scratch kept between calls"), "{ir}");
+    assert!(ir.contains("reentrant\\22:true"), "{ir}");
+    codegen.compile_to_so(&ir, "target/kept.so").unwrap();
+    let lib = rho_lang::dl::Library::open(std::path::Path::new("target/kept.so")).unwrap();
+    let with_args: unsafe extern "C" fn(*const f64, *mut f64) = unsafe { lib.get("rho_kernel_exec_with_args").unwrap() };
+    let bounded: unsafe extern "C" fn(*const f64, *mut f64, i64) = unsafe { lib.get("rho_kernel_exec_bounded").unwrap() };
+    let cells = 128 * 128;
+    let grids: Vec<Vec<f64>> = (0..8).map(|t| (0..cells).map(|i| ((i as f64) * 0.11 + t as f64).cos()).collect()).collect();
+    let alone: Vec<Vec<u64>> = grids
+        .iter()
+        .map(|g| {
+            let mut out = vec![0.0f64; cells];
+            unsafe { with_args(g.as_ptr(), out.as_mut_ptr()) };
+            bits(&out)
+        })
+        .collect();
+    assert!(alone.windows(2).all(|w| w[0] != w[1]));
+    std::thread::scope(|s| {
+        for (t, (grid, want)) in grids.iter().zip(&alone).enumerate() {
+            let (with_args, bounded) = (&with_args, &bounded);
+            s.spawn(move || {
+                for _ in 0..200 {
+                    let mut out = vec![0.0f64; cells];
+                    if t % 2 == 0 {
+                        unsafe { with_args(grid.as_ptr(), out.as_mut_ptr()) };
+                    } else {
+                        unsafe { bounded(grid.as_ptr(), out.as_mut_ptr(), cells as i64) };
+                    }
+                    assert_eq!(&bits(&out), want, "thread {t}");
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -5738,6 +5771,73 @@ int main(void) {
     // A prefix that is not a C identifier is refused.
     let codegen = LlvmCodeGen::new("bad");
     assert!(codegen.compile_to_static("", "target/static_link/libbad.a", "1bad").is_err());
+}
+
+#[test]
+fn test_every_runtime_symbol_of_a_static_kernel_carries_its_prefix() {
+    // Each kernel brings its own runtime, so every name it defines must
+    // carry its prefix, or a second kernel in the same program defines it
+    // twice. Three kernels — one keeping scratch between calls, so its
+    // calls take and give back that scratch — are linked into one program,
+    // each defines only names under its prefix, and each computes its own
+    // cells: the interpreter's bits.
+    let sources = [
+        ("k_one", "{\n    A:◯ □ 128 128\n    (A × 2.0) → B\n    ((▷0 B + ▽0 B + ▷1 B + ▽1 B) × 0.25) → C\n    ((▷0 C + ▽0 C) + (□1 (◇+1 C))) → =\n}"),
+        ("k_two", "{\n    A:◯ □ 128 128\n    ((⍋1 A) + (◈+1 A)) → =\n}"),
+        ("k_three", "{\n    A:◯ □ 128 128\n    (A × A) → =\n}"),
+    ];
+    let dir = std::path::Path::new("target/static_link_many");
+    std::fs::create_dir_all(dir).unwrap();
+    let cells = 128 * 128;
+    let a: Vec<f64> = (0..cells).map(|i| ((i as f64) * 0.013).sin()).collect();
+    let mut wants = Vec::new();
+    for (prefix, source) in sources {
+        let block = parse_rho_program(source).unwrap();
+        let mut codegen = LlvmCodeGen::new(prefix);
+        let ir = codegen.generate_llvm_ir(&block).unwrap();
+        let lib = dir.join(format!("lib{prefix}.a"));
+        codegen.compile_to_static(&ir, &lib.to_string_lossy(), prefix).unwrap();
+        let nm = std::process::Command::new("nm").args(["--defined-only", "-g"]).arg(&lib).output().unwrap();
+        let listing = String::from_utf8(nm.stdout).unwrap();
+        let names: Vec<&str> = listing.lines().filter_map(|l| l.split_whitespace().nth(2)).collect();
+        assert!(names.iter().any(|n| n.starts_with(&format!("{prefix}_rt_call_enter"))), "{listing}");
+        let stray: Vec<&&str> = names.iter().filter(|n| !n.starts_with(&format!("{prefix}_"))).collect();
+        assert!(stray.is_empty(), "{prefix}: {stray:?}");
+        let mut env: Env<f64> = Env::new();
+        env.insert("A".to_string(), Grid::from(vec![128, 128], a.clone()));
+        wants.push(bits(&interpret(&block, &env, 0.0).unwrap()["OUTPUT"].cells));
+    }
+    assert!(LlvmCodeGen::new("k_one").generate_llvm_ir(&parse_rho_program(sources[0].1).unwrap()).unwrap().contains("scratch kept between calls"));
+    let main = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+void k_one_exec_spaces(void **); void k_two_exec_spaces(void **); void k_three_exec_spaces(void **);
+int main(void) {
+    enum { N = 128 * 128 };
+    static double a[N], o[3][N];
+    for (int i = 0; i < N; i++) a[i] = sin(i * 0.013);
+    void *t1[5] = {a, 0, 0, o[0]};
+    void *t2[2] = {a, o[1]}, *t3[2] = {a, o[2]};
+    for (int round = 0; round < 2; round++) { k_one_exec_spaces(t1); k_two_exec_spaces(t2); k_three_exec_spaces(t3); }
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < N; i++) printf("%.17g\n", o[k][i]);
+    return 0;
+}
+"#;
+    std::fs::write(dir.join("main.c"), main).unwrap();
+    let built = std::process::Command::new("cc")
+        .args(["-O2", "main.c", "-L.", "-lk_one", "-lk_two", "-lk_three", "-lpthread", "-lm", "-o", "main"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = std::process::Command::new(dir.join("main")).output().unwrap();
+    let got: Vec<f64> = String::from_utf8(out.stdout).unwrap().lines().map(|l| l.parse().unwrap()).collect();
+    assert_eq!(got.len(), 3 * cells);
+    for (k, want) in wants.iter().enumerate() {
+        assert_eq!(&bits(&got[k * cells..(k + 1) * cells]), want, "{}", sources[k].0);
+    }
 }
 
 #[test]
@@ -7027,4 +7127,46 @@ fn test_a_fixed_point_residue_of_a_negative_number_takes_the_divisors_sign() {
         let run = rho_lang::codegen::sv::simulate(&circuit, std::path::Path::new(&format!("target/sv_residue_{width}_{frac}")), &[a.to_vec(), b.to_vec()]).unwrap();
         assert_eq!(run.output, want, "{width}.{frac}: the circuit\n{}", circuit.module);
     }
+}
+
+#[test]
+fn test_the_interpreter_sorts_a_grades_line_once() {
+    // Every cell of a line asks for the same order. Sorted again for each
+    // of them, a grade of 262144 cells did not finish; sorted once a line,
+    // it takes a moment, and gives the order a direct sort gives.
+    let n = 262144usize;
+    let values: Vec<f64> = (0..n).map(|i| (((i * 7919) % 1000003) as f64 * 0.37).sin()).collect();
+    for (glyph, down) in [("⍋", false), ("⍒", true)] {
+        let block = parse_rho_program(&format!("{{\n    X:◯ □ {n}\n    ({glyph} X) → =\n}}")).unwrap();
+        let mut env: Env<f64> = Env::new();
+        env.insert("X".to_string(), Grid::from(vec![n], values.clone()));
+        let started = std::time::Instant::now();
+        let got = interpret_with(&block, &env, &Options { tau: 0.0, max_sweeps: 1 }).unwrap()["OUTPUT"].cells.clone();
+        assert!(started.elapsed().as_secs() < 30, "{glyph}: {:?}", started.elapsed());
+        let mut want: Vec<usize> = (0..n).collect();
+        want.sort_by(|&i, &j| {
+            let order = values[i].partial_cmp(&values[j]).unwrap();
+            if down { order.reverse() } else { order }
+        });
+        assert_eq!(got, want.iter().map(|&i| i as f64).collect::<Vec<f64>>(), "{glyph}");
+    }
+}
+
+#[test]
+fn test_a_hint_never_rewrites_a_comment() {
+    // The program parses and is refused later, so any change that still
+    // parses would pass; a comment's prose (`[LO, HI)`, `exp(t)`) was
+    // offered as the fix under the real reason. A change that leaves the
+    // code as it was is no hint.
+    let source = "{\n    // The share of cells in [LO, HI), and exp(t) of it.\n    X:◯ □ 4 4\n    (X × 2.0) → Y /* np.sum(Y) */\n    (16 ⍴ (Y + 1.0)) → =\n}";
+    let block = parse_rho_program(source).unwrap();
+    let err = LlvmCodeGen::new("hint_comment").generate_llvm_ir(&block).unwrap_err();
+    assert!(err.to_string().contains("⍴"), "{err}");
+    let hints = rho_lang::hint::suggest(source, &err);
+    assert!(hints.is_empty(), "{}", rho_lang::hint::render(&hints, rho_lang::hint::Lang::En));
+    // On code, the same habit is still given back.
+    let refused = "{\n    X:◯ □ 4 4\n    np.sum(X) → =\n}";
+    let err = parse_rho_program(refused).unwrap_err();
+    let hints = rho_lang::hint::suggest(refused, &err);
+    assert!(hints.iter().any(|h| h.apply(refused).is_some_and(|f| parse_rho_program(&f).is_ok())), "{}", rho_lang::hint::render(&hints, rho_lang::hint::Lang::En));
 }

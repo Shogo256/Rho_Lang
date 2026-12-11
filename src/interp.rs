@@ -14,7 +14,9 @@
 use crate::ast::*;
 use crate::error::{HarmonyDisruption, Result};
 use crate::numeric::{integer_power, Compare, Numeric};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// One space's contents, with the shape that gives its cells meaning.
 #[derive(Debug, Clone, PartialEq)]
@@ -381,14 +383,29 @@ fn shape_of<S: Numeric>(expr: &Expr, env: &Env<S>, line: usize) -> Result<Option
     })
 }
 
+thread_local! {
+    /// The order of each line a grade has put in order during one `eval`,
+    /// by the grade's node and the line's first cell. Every cell of a line
+    /// asks for the same order; sorting the line once for each of them was
+    /// n² log n a line, which a grade of 262144 cells never finished. The
+    /// tree is fixed (calls are expanded before) and so is the environment
+    /// within one `eval`, which clears the table before and after.
+    static GRADES: RefCell<Orders> = RefCell::new(HashMap::new());
+}
+
+/// A grade's order of a line, by the grade's node and the line's first cell.
+type Orders = HashMap<(usize, usize), Rc<Vec<usize>>>;
+
 /// Evaluate an expression to a whole grid.
 fn eval<S: Numeric>(expr: &Expr, env: &Env<S>, tau: f64, line: usize) -> Result<Grid<S>> {
     let shape = shape_of(expr, env, line)?
         .ok_or_else(|| err(line, "an expression with no space in it has no shape"))?;
+    GRADES.with(|g| g.borrow_mut().clear());
     let cells = (0..shape.iter().product::<usize>().max(1))
         .map(|i| eval_cell(expr, env, tau, line, &shape, i, &[]))
-        .collect::<Result<Vec<S>>>()?;
-    Ok(Grid { shape, cells })
+        .collect::<Result<Vec<S>>>();
+    GRADES.with(|g| g.borrow_mut().clear());
+    Ok(Grid { shape, cells: cells? })
 }
 
 /// Whether `ind` of the expression is 1 at this cell: a comparison's truth,
@@ -659,6 +676,10 @@ fn eval_cell<S: Numeric>(
                 .ok_or_else(|| err(line, format!("axis {a} is past the end of {inner_shape:?}")))?;
             let position = (mapped / stride) % extent;
             let start = flat_of_line(&inner_shape, a, mapped);
+            let key = (expr as *const Expr as usize, start);
+            if let Some(order) = GRADES.with(|g| g.borrow().get(&key).cloned()) {
+                return Ok(S::constant(order[position] as f64));
+            }
             let mut cells = Vec::with_capacity(extent);
             for step in 0..extent {
                 cells.push(eval_at(operand, env, tau, line, &inner_shape, start + step * stride)?);
@@ -675,7 +696,9 @@ fn eval_cell<S: Numeric>(
                     S::truth(&x.compare(y, Compare::Gt)),
                 )
             });
-            Ok(S::constant(order[position] as f64))
+            let value = S::constant(order[position] as f64);
+            GRADES.with(|g| g.borrow_mut().insert(key, Rc::new(order)));
+            Ok(value)
         }
 
         Expr::BinaryOp { op, lhs, rhs } => {

@@ -15,6 +15,25 @@ A's. In the circuit that is one divider and no
 multiplier. Floating point is unchanged. The test holds the reference and
 the circuit to answers written out by hand.
 
+Every kernel is reentrant. A kernel that keeps scratch between calls (a
+large intermediate, as a box filter's) said `"reentrant": false`, and two
+threads calling it at once overwrote each other's values without a word.
+The kept scratch is now lent to one call at a time: an entrypoint takes it
+when it starts and gives it back when it returns, and a call that overlaps
+it gets scratch of its own, wiped and freed when it ends. A call alone pays
+one atomic exchange. Eight threads through two entrypoints get what a call
+alone gets.
+
+The interpreter sorts a grade's line once. Every cell of a line asked for
+the order, and the line was sorted again for each of them, n² log n a
+line: a grade of 262144 cells did not finish. The order is now kept for
+the length of one flow; the same grade takes under a second.
+
+Hints leave comments alone. A refusal after parsing (a reshape of a
+computed value) let any change that still parsed pass as a fix, and a
+comment's prose — `[LO, HI)`, `exp(t)` — was offered as one under the real
+reason. A change that leaves the code as it was is no longer a hint.
+
 ## 1.7.0 — 2026-12-10
 
 A space read under two lifts at once in the circuit. `(□1 X) - (□0 X)`,

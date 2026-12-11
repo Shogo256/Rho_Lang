@@ -14,8 +14,9 @@
  *
  * Two calls of a kernel may run at once, from two threads of the caller:
  * each hands its parts its own table of pointers (`ctx`), a sweep on the
- * caller alone touches nothing shared, and a sweep split across the pool
- * takes the pool for itself until it is done.
+ * caller alone touches nothing shared, a sweep split across the pool takes
+ * the pool for itself until it is done, and the scratch kept between calls
+ * is held by one call at a time.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,11 +27,63 @@
  * compile time, so it is made on first use and kept until the library
  * unloads; a call then pays no page faults for memory it only borrows,
  * which cost more than the sweeps did at a million cells. */
+/* Zero memory in a way the compiler may not drop as a dead store: the
+ * empty asm claims to read the bytes after the memset. */
+static void rt_wipe(void *p, unsigned long n) {
+    memset(p, 0, n);
+    __asm__ __volatile__("" : : "r"(p) : "memory");
+}
+
+/* Two calls at once must not share it. Every entrypoint says when a call
+ * starts and ends, on the caller's thread; the call that finds the kept
+ * scratch free holds it until it ends, and a call that overlaps it gets
+ * scratch of its own, wiped and freed when it ends. A call alone, the usual
+ * case, pays one exchange. */
+struct rt_fresh {
+    struct rt_fresh *next;
+    unsigned long bytes;
+};
+static int rt_keep_busy;
+static _Thread_local long rt_call_depth;
+static _Thread_local int rt_call_owns;
+static _Thread_local struct rt_fresh *rt_call_fresh;
+void rho_rt_call_enter(void) {
+    if (rt_call_depth++ > 0) return;
+    int expected = 0;
+    rt_call_owns = __atomic_compare_exchange_n(&rt_keep_busy, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    rt_call_fresh = 0;
+}
+void rho_rt_call_leave(void) {
+    if (--rt_call_depth > 0) return;
+    if (rt_call_owns) {
+        rt_call_owns = 0;
+        __atomic_store_n(&rt_keep_busy, 0, __ATOMIC_RELEASE);
+    }
+    while (rt_call_fresh != 0) {
+        struct rt_fresh *f = rt_call_fresh;
+        rt_call_fresh = f->next;
+        rt_wipe(f, sizeof *f + f->bytes);
+        free(f);
+    }
+}
+
 #define RT_MAX_SCRATCH 4096
 static void *rt_scratch[RT_MAX_SCRATCH];
 static unsigned long rt_scratch_bytes[RT_MAX_SCRATCH];
 static long rt_scratch_count;
 void *rho_rt_scratch(void **slot, unsigned long bytes) {
+    if (rt_call_depth > 0 && !rt_call_owns) {
+        /* The header is 16 bytes, so the cells keep malloc's alignment. */
+        struct rt_fresh *f = malloc(sizeof *f + bytes);
+        if (f == 0) {
+            fputs("rho kernel: out of memory for its scratch\n", stderr);
+            abort();
+        }
+        f->bytes = bytes;
+        f->next = rt_call_fresh;
+        rt_call_fresh = f;
+        return f + 1;
+    }
     void *kept = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (kept != 0) return kept;
     /* Two first calls at once each allocate, and the one that loses the
@@ -58,13 +111,6 @@ static void rt_free_scratch(void) {
     long kept = rt_scratch_count < RT_MAX_SCRATCH ? rt_scratch_count : RT_MAX_SCRATCH;
     for (long i = 0; i < kept; i++) free(rt_scratch[i]);
     rt_scratch_count = 0;
-}
-
-/* Zero memory in a way the compiler may not drop as a dead store: the
- * empty asm claims to read the bytes after the memset. */
-static void rt_wipe(void *p, unsigned long n) {
-    memset(p, 0, n);
-    __asm__ __volatile__("" : : "r"(p) : "memory");
 }
 
 /* Overwrite `bytes` of the stack below the caller: the frames a kernel's

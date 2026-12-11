@@ -14,7 +14,7 @@
 //! Japanese.
 
 use crate::error::HarmonyDisruption;
-use crate::parser::parse_rho_program;
+use crate::parser::{parse_rho_program, remove_comments};
 
 /// The language hints are written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -941,6 +941,11 @@ pub fn suggest(source: &str, err: &HarmonyDisruption) -> Vec<Hint> {
     let mut consider = |notes: Vec<(&'static str, Vec<String>)>, edit: Edit, found: &mut Vec<(bool, Hint, String)>| {
         let edited = apply_compound(&edit, source);
         if seen.contains(&edited) || edited == source {
+            return;
+        }
+        // A change that leaves the code as it was touched only a comment:
+        // prose is no habit, and a refusal after parsing would let it pass.
+        if remove_comments(&edited) == remove_comments(source) {
             return;
         }
         seen.push(edited.clone());

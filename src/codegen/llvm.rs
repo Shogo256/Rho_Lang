@@ -333,8 +333,7 @@ pub struct LlvmCodeGen {
     /// entrypoints store the spaces there, the body stores what it
     /// allocates, and a part loads what it reads. The table is on the
     /// entrypoint's stack and handed down as `%rho.ctx`, so two calls at
-    /// once each have their own: a kernel that keeps no scratch is
-    /// reentrant.
+    /// once each have their own.
     slots: RefCell<BTreeMap<String, usize>>,
     slot_count: Cell<usize>,
     /// Names for the instructions that address the table.
@@ -750,7 +749,9 @@ impl LlvmCodeGen {
         // The floating-point control the body computes under: the caller's
         // is saved and the default set before the body, and put back after.
         ir.push_str("declare i64 @rho_rt_fp_enter()\n");
-        ir.push_str("declare void @rho_rt_fp_leave(i64)\n\n");
+        ir.push_str("declare void @rho_rt_fp_leave(i64)\n");
+        ir.push_str("declare void @rho_rt_call_enter()\n");
+        ir.push_str("declare void @rho_rt_call_leave()\n\n");
 
         // What the last call's `⇒` loops did: how many sweeps in all, and
         // whether every one of them stopped on the tolerance rather than on
@@ -766,6 +767,7 @@ impl LlvmCodeGen {
         self.emit_shared_body(block, &mut ir)?;
 
         // 1. Static entrypoint: void @rho_kernel_exec()
+        let from = ir.len();
         ir.push_str("define void @rho_kernel_exec() #0 {\n");
         ir.push_str("entry:\n");
         self.emit_frame(&mut ir);
@@ -812,8 +814,10 @@ impl LlvmCodeGen {
             ir.push_str("  ret void\n");
         }
         ir.push_str("}\n\n");
+        Self::leave_on_return(&mut ir, from);
 
         // 2. C-ABI entrypoint: void @rho_kernel_exec_with_args(ptr, ptr)
+        let from = ir.len();
         ir.push_str("define void @rho_kernel_exec_with_args(ptr %in_ptr, ptr %out_ptr) #0 {\n");
         ir.push_str("entry:\n");
         self.emit_frame(&mut ir);
@@ -828,6 +832,7 @@ impl LlvmCodeGen {
         self.emit_given(&mut ir, &|_| None);
         self.emit_entry(&mut ir, &Self::in_out("%in_ptr", "%out_effective"), Vec::new());
         ir.push_str("}\n\n");
+        Self::leave_on_return(&mut ir, from);
 
         // 3. Length-checked C-ABI entrypoint. The two-argument form has to trust
         // the caller to have allocated element_count() doubles; this one clamps
@@ -872,6 +877,7 @@ impl LlvmCodeGen {
              \x20 ret void\n\
              }}\n\n"
         ));
+        let from = ir.len();
         ir.push_str(
             "define internal void @rho_bounded_body(ptr %in_ptr, ptr %out_ptr, i64 %n) #1 {\n",
         );
@@ -902,6 +908,7 @@ impl LlvmCodeGen {
             "%sweep",
         )?;
         ir.push_str("}\n\n");
+        Self::leave_on_return(&mut ir, from);
 
         // 4. Every space at call time: void @rho_kernel_exec_spaces(ptr)
         //
@@ -953,8 +960,7 @@ impl LlvmCodeGen {
         ir.push_str(&self.keeps.borrow());
         ir.push('\n');
 
-        // The metadata last: whether the kernel keeps scratch, and so is
-        // reentrant, is known only now.
+        // The metadata last: what the kernel keeps is known only now.
         let (meta_escaped, meta_len) = Self::c_string(&self.generate_metadata_json());
         ir.push_str(&format!(
             "@.rho_meta_str = private unnamed_addr constant [{meta_len} x i8] c\"{meta_escaped}\", align 1\n\n"
@@ -1400,9 +1406,15 @@ impl LlvmCodeGen {
     /// and its record of passed spaces, on its own stack, so that calls at
     /// once do not share them. The table's length is known when the whole
     /// module is (`CTX_SLOTS` is replaced then).
+    ///
+    /// It also starts the call for the runtime, which lends the scratch kept
+    /// between calls to one call at a time and gives an overlapping call
+    /// scratch of its own; every way out of the function ends the call
+    /// (`leave_on_return`).
     fn emit_frame(&self, ir: &mut String) {
         let elem = self.precision.llvm_type();
         let n = self.space_shapes.len().max(1);
+        ir.push_str("  call void @rho_rt_call_enter()\n");
         ir.push_str(&format!("  %rho.ctx = alloca [{CTX_SLOTS} x ptr], align 8\n"));
         ir.push_str(&format!("  %rho.partial.p = alloca [{MAX_PARTS} x {elem}], align 64\n"));
         ir.push_str(&format!("  %rho.given.p = alloca [{n} x i8], align 8\n"));
@@ -1410,6 +1422,13 @@ impl LlvmCodeGen {
         ir.push_str(&format!("  store ptr %rho.partial.p, ptr {at}\n"));
         let at = self.ctx_slot(ir, self.given_slot());
         ir.push_str(&format!("  store ptr %rho.given.p, ptr {at}\n"));
+    }
+
+    /// End the call for the runtime at every return of the function that
+    /// starts at `from`, the last one written: what `emit_frame` started.
+    fn leave_on_return(ir: &mut String, from: usize) {
+        let function = ir.split_off(from);
+        ir.push_str(&function.replace("  ret void\n", "  call void @rho_rt_call_leave()\n  ret void\n"));
     }
 
     /// Slot of a pointer in the call's table, storing it there the first
@@ -1501,6 +1520,7 @@ impl LlvmCodeGen {
     /// which uses scratch of its own — so a caller passes its inputs and its
     /// output, and may leave every intermediate to the kernel.
     fn emit_spaces_entrypoint(&self, ir: &mut String) -> Result<()> {
+        let from = ir.len();
         ir.push_str("define void @rho_kernel_exec_spaces(ptr %spaces) #0 {\n");
         ir.push_str("entry:\n");
         self.emit_frame(ir);
@@ -1575,6 +1595,7 @@ impl LlvmCodeGen {
 
         self.emit_entry(ir, &provided, heap);
         ir.push_str("}\n\n");
+        Self::leave_on_return(ir, from);
         Ok(())
     }
 
@@ -5131,13 +5152,14 @@ impl LlvmCodeGen {
             _ => String::new(),
         };
         // Reentrant: two calls may run at once. Every call has its own table
-        // and stack; scratch kept between calls is the kernel's one copy.
+        // and stack, and the scratch kept between calls is held by one call
+        // at a time (rho_rt_call_enter): an overlapping call gets its own.
         format!(
             "{{\"precision\":\"{}\",\"elements\":{},\"threads\":{},\"reentrant\":{},\"spaces\":[{}],\"bindings\":[{}]{}}}",
             self.precision,
             self.elements,
             self.threads,
-            self.keep_count.get() == 0,
+            true,
             spaces.join(","),
             bindings.join(","),
             iteration
@@ -5249,7 +5271,7 @@ impl LlvmCodeGen {
         let temp_rt = format!("{output_path}.rt.c");
         let (kernel_o, rt_o) = (format!("{output_path}.kernel.o"), format!("{output_path}.rt.o"));
         fs::write(&temp_ll, ir)?;
-        let renames: String = ["scratch", "zeroize", "run", "parts", "fp_enter", "fp_leave", "grade_f64", "grade_f32"]
+        let renames: String = ["scratch", "zeroize", "run", "parts", "fp_enter", "fp_leave", "call_enter", "call_leave", "grade_f64", "grade_f32"]
             .iter()
             .map(|f| format!("#define rho_rt_{f} {prefix}_rt_{f}\n"))
             .collect();

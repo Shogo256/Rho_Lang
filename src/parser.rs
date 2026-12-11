@@ -1108,7 +1108,7 @@ fn leading_word(text: &str) -> Option<(&str, &str)> {
     Some((word, &text[end..]))
 }
 
-fn remove_comments(input: &str) -> String {
+pub(crate) fn remove_comments(input: &str) -> String {
     let mut result = String::new();
     let mut in_block_comment = false;
     let mut chars = input.chars().peekable();

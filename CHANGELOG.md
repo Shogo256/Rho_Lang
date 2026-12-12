@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.1 — 2026-12-12
 
 The residue in fixed point. `A | B` was computed as written,
 B - A × ⌊B ÷ A⌋, with the quotient truncated toward zero at F bits; when

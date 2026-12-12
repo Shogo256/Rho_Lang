@@ -17,6 +17,13 @@
 whole arrays, with no indices and no loops, and `rhoc` turns it into a native
 kernel, a JAX module or a SystemVerilog circuit.
 
+The glyphs come from wasan (和算), the mathematics of Edo Japan, of Seki
+Takakazu (関孝和) and his school: a computation is a board moved all at
+once, as a soroban's beads are, not a loop stepping through it. `◯` is
+enri (円理), `□` hōjin (方陣), `◇` dasseki (垜積), `→` ruten (流転), `=`
+tō (答); the [syntax reference](https://github.com/Shogo256/Rho_Lang/wiki/Syntax-Reference)
+has the rest.
+
 ## What it gives you
 
 - **One source, the same answer on every target.** The native kernel, the
